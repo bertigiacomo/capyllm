@@ -1,0 +1,17 @@
+.git
+.github
+.claude
+.gemini
+node_modules
+frontend/node_modules
+frontend/dist
+data
+scratch
+tests
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+PLAN.md

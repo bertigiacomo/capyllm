@@ -10,10 +10,26 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
-      - CAPY_MASTER_KEY=generate-a-strong-random-master-key-here
+      # Required, read from the .env file next to this one:
+      #   echo "CAPY_MASTER_KEY=$(openssl rand -hex 32)" > .env
+      # Changing it makes the stored provider keys unreadable.
+      - CAPY_MASTER_KEY=${CAPY_MASTER_KEY:?set it in .env, see README.md}
+      # Required: signs admin session cookies (falls back to CAPY_MASTER_KEY if omitted).
+      # - CAPY_COOKIE_SECRET=generate-another-random-secret
+      # Optional: comma separated origins allowed to call the admin API with credentials.
+      # /v1 is always callable from any origin without credentials.
+      # - CAPY_CORS_ORIGINS=https://dashboard.example.com
       - CAPY_ORIGIN=http://localhost:3000
       - CAPY_RP_ID=localhost
       - CAPY_DB_PATH=/data/capyllm.db
+      # Optional tuning:
+      # - CAPY_LOG_RETENTION_DAYS=30        # automatic log pruning, 0 disables
+      # - CAPY_MAX_BODY_MB=32               # max /v1 request body size
+      # - CAPY_METRICS_TOKEN=change-me      # enables GET /metrics (Prometheus) with this bearer token
+      # - CAPY_UPSTREAM_TIMEOUT_MS=60000    # connect / first-byte timeout towards providers
+      # - CAPY_UPDATE_CHECK=false           # disable the daily GitHub release check
+      # - CAPY_ENABLE_JEV=true              # enable the private Jev decision endpoints
+    # Schema upgrades back up the database to /data/backups first (newest 5 kept).
     volumes:
       - capy_data:/data
 

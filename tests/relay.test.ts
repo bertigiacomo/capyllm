@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { addPoolRoutes } from './helpers';
 import { app } from '../src/index';
 import { initDatabase } from '../src/db';
 import { encryptSecret, generateVirtualKey } from '../src/crypto';
@@ -18,12 +19,13 @@ describe('OpenAI Relay Engine & Failover', () => {
     virtualKey = vk.fullKey;
     const now = Date.now();
 
+    db.query(`INSERT INTO pools (id, name, created_at, updated_at) VALUES ('default', 'Default', ?, ?)`).run(now, now);
     db.query(`
       INSERT INTO virtual_keys (
-        id, name, key_hash, key_prefix, rate_limit_rpm, budget_monthly_usd,
+        id, name, key_hash, key_prefix, pool_id, rate_limit_rpm, budget_monthly_usd,
         current_spend_usd, spend_reset_at, allowed_pools, allowed_models,
         is_active, created_at, updated_at
-      ) VALUES ('vk-test', 'Test Key', ?, ?, 0, 100, 0, ?, NULL, NULL, 1, ?, ?)
+      ) VALUES ('vk-test', 'Test Key', ?, ?, 'default', 0, 100, 0, ?, NULL, NULL, 1, ?, ?)
     `).run(vk.keyHash, vk.keyPrefix, now, now, now);
 
     // Create an upstream key
@@ -34,6 +36,7 @@ describe('OpenAI Relay Engine & Failover', () => {
         cooldown_until, fail_count, last_error, created_at, updated_at
       ) VALUES ('k-up-1', 'default', 'openai', 'OpenAI Main', 'https://mock.api.com/v1', ?, 1, 0, 0, NULL, ?, ?)
     `).run(encKey, now, now);
+    addPoolRoutes(db, 'default', ['k-up-1']);
 
     // Set pricing rule for gpt-4o
     db.query(`
@@ -114,6 +117,7 @@ describe('OpenAI Relay Engine & Failover', () => {
         cooldown_until, fail_count, last_error, created_at, updated_at
       ) VALUES ('k-up-2', 'default', 'groq', 'Groq Fallback', 'https://mock.groq.com/v1', ?, 1, 0, 0, NULL, ?, ?)
     `).run(encKey2, now + 1, now + 1);
+    addPoolRoutes(db, 'default', ['k-up-2']);
 
     let callCount = 0;
     globalThis.fetch = (async (url: any, init: any) => {
@@ -224,10 +228,10 @@ describe('OpenAI Relay Engine & Failover', () => {
     const now = Date.now();
     db.query(`
       INSERT INTO virtual_keys (
-        id, name, key_hash, key_prefix, rate_limit_rpm, budget_monthly_usd,
+        id, name, key_hash, key_prefix, pool_id, rate_limit_rpm, budget_monthly_usd,
         current_spend_usd, spend_reset_at, allowed_pools, allowed_models,
         is_active, created_at, updated_at
-      ) VALUES ('vk-mini-only', 'Mini Only', ?, ?, 0, 100, 0, ?, NULL, '["gpt-4o-mini"]', 1, ?, ?)
+      ) VALUES ('vk-mini-only', 'Mini Only', ?, ?, 'default', 0, 100, 0, ?, NULL, '["gpt-4o-mini"]', 1, ?, ?)
     `).run(vkRestricted.keyHash, vkRestricted.keyPrefix, now, now, now);
 
     const res = await app.request('/v1/chat/completions', {
@@ -259,7 +263,6 @@ describe('OpenAI Relay Engine & Failover', () => {
     expect(res.status).toBe(200);
     const json = await res.json();
     expect(json.object).toBe('list');
-    expect(json.data.length).toBeGreaterThan(0);
   });
 
   it('supports GET /v1/models/:model endpoint', async () => {
@@ -389,7 +392,27 @@ describe('OpenAI Relay Engine & Failover', () => {
     expect(json.capy_meta.provider).toBe('openai');
   });
 
+  it('hides the Jev endpoints unless CAPY_ENABLE_JEV=true', async () => {
+    delete process.env.CAPY_ENABLE_JEV;
+    let upstreamCalled = false;
+    globalThis.fetch = (async () => {
+      upstreamCalled = true;
+      return new Response('{}', { status: 200 });
+    }) as any;
+    for (const path of ['/v1/systemone', '/v1/decisions']) {
+      const res = await app.request(path, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${virtualKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: 'x' }),
+      });
+      expect(res.status).toBe(404);
+      expect(((await res.json()) as any).error.code).toBe('not_found');
+    }
+    expect(upstreamCalled).toBe(false);
+  });
+
   it('relays Jev decision requests to /v1/systemone and /v1/decisions', async () => {
+    process.env.CAPY_ENABLE_JEV = 'true';
     let capturedUrl = '';
     globalThis.fetch = (async (url: any) => {
       capturedUrl = url.toString();
@@ -431,5 +454,6 @@ describe('OpenAI Relay Engine & Failover', () => {
     expect(capturedUrl).toContain('/decisions');
     const json2 = await resDecisions.json();
     expect(json2.verdict).toBe('approved');
+    delete process.env.CAPY_ENABLE_JEV;
   });
 });

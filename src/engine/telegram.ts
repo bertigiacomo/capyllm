@@ -3,6 +3,14 @@ import { decryptSecret, encryptSecret } from '../crypto';
 
 // In-memory cache for ultra-fast lookup (invalidated on settings update)
 let cachedSettings: TelegramSettings | null = null;
+/** When the current budget period began (0 for a budget that never resets). */
+function periodStart(resetAt: number | null | undefined, cadence: string): number {
+  if (!resetAt) return 0;
+  const days = cadence === 'daily' ? 1 : cadence === 'weekly' ? 7 : 31;
+  return resetAt - days * 86_400_000;
+}
+
+const lastKeyErrorNotified = new Map<string, number>();
 let lastCooldownNotified = new Map<string, number>(); // keyId -> timestamp
 
 export function clearTelegramCache(): void {
@@ -203,6 +211,26 @@ export function notifyKeyCooldownAsync(
   });
 }
 
+/** Alerts the administrator that a provider refused a key (401) or its credit (402). */
+export function notifyKeyErrorAsync(key: UpstreamKey, errorMsg: string): void {
+  queueMicrotask(async () => {
+    try {
+      const config = getTelegramConfig();
+      if (!config.isEnabled || !config.notifyOnKeyError || !config.botToken || !config.chatId) return;
+      const now = Date.now();
+      if (now - (lastKeyErrorNotified.get(key.id) || 0) < 60 * 60 * 1000) return;
+      lastKeyErrorNotified.set(key.id, now);
+      await sendTelegramRaw(
+        config.botToken,
+        config.chatId,
+        `<b>CapyLLM: provider key refused</b>\n\n<b>Key:</b> ${escapeHtml(key.name)}\n<b>Provider:</b> <code>${escapeHtml(key.provider)}</code>\n<i>${escapeHtml(errorMsg)}</i>`
+      );
+    } catch (err) {
+      console.error('[CapyLLM Telegram Notification Error]:', err);
+    }
+  });
+}
+
 /**
  * Notification when a CapyKey reaches 80% of its budget limit.
  * Debounced: triggers at most once per reset cycle.
@@ -227,7 +255,7 @@ export function notifyBudgetWarningAsync(
 
       // Check if already notified for this cycle
       const row = db.query('SELECT last_budget_warning_at, spend_reset_at FROM virtual_keys WHERE id = ?').get(vk.id) as any;
-      if (row?.last_budget_warning_at && row.last_budget_warning_at > (row.spend_reset_at ? row.spend_reset_at - 30 * 86400000 : 0)) {
+      if (row?.last_budget_warning_at && row.last_budget_warning_at > periodStart(row.spend_reset_at, cadence)) {
         // Already warned within this budget period
         return;
       }

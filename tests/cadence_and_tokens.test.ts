@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from 'bun:test';
+import { addPoolRoutes } from './helpers';
 import { initDatabase, getDatabase, closeDatabase, calculateNextResetAt } from '../src/db';
 import { generateVirtualKey, encryptSecret } from '../src/crypto';
 import { app } from '../src/index';
@@ -106,6 +107,11 @@ describe('CapyKey Token Budgets, Cadences & Model Partitioning', () => {
       now,
       now
     );
+
+    // Both CapyKeys share one pool served by the OpenAI key
+    db.query(`INSERT INTO pools (id, name, created_at, updated_at) VALUES ('default', 'Default', ?, ?)`).run(now, now);
+    db.query("UPDATE virtual_keys SET pool_id = 'default' WHERE id IN ('vk-frontier', 'vk-base')").run();
+    addPoolRoutes(db, 'default', ['key-openai']);
 
     // Test A: Calling Base model (gpt-4o-mini) with Frontier CapyKey should be BLOCKED (403)
     const resA = await app.request('/v1/chat/completions', {

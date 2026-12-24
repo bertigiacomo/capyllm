@@ -11,6 +11,7 @@ import {
   getAvailableKeysForPool,
   clearRoundRobinCounters,
 } from '../src/engine/pool';
+import { addPoolRoutes } from './helpers';
 
 describe('Upstream Key Pooling & Failover', () => {
   let db: any;
@@ -18,12 +19,14 @@ describe('Upstream Key Pooling & Failover', () => {
   beforeEach(() => {
     db = initDatabase(':memory:');
     clearRoundRobinCounters();
+    const now = Date.now();
+    db.query(`INSERT INTO pools (id, name, created_at, updated_at) VALUES ('default', 'Default', ?, ?)`).run(now, now);
   });
 
   it('calculates progressive cooldown and retry-after header', () => {
-    // Progressive backoff: 60s, 120s, 300s
-    expect(calculateCooldownMs(0)).toBe(60_000);
-    expect(calculateCooldownMs(1)).toBe(120_000);
+    // Progressive backoff: 20s, 60s, 300s
+    expect(calculateCooldownMs(0)).toBe(20_000);
+    expect(calculateCooldownMs(1)).toBe(60_000);
     expect(calculateCooldownMs(2)).toBe(300_000);
     expect(calculateCooldownMs(5)).toBe(300_000);
 
@@ -46,6 +49,7 @@ describe('Upstream Key Pooling & Failover', () => {
       VALUES (?, 'default', 'openai', 'Key 2', 'https://api.openai.com/v1', ?, 1, ?, ?)
     `).run('k2', key2, now + 1, now + 1);
 
+    addPoolRoutes(db, 'default', ['k1', 'k2']);
     const first = selectKeyFromPool('default');
     const second = selectKeyFromPool('default');
 
@@ -70,6 +74,7 @@ describe('Upstream Key Pooling & Failover', () => {
       VALUES (?, 'default', 'openai', 'Key 2', 'https://api.openai.com/v1', ?, 1, ?, ?)
     `).run('k2', key2, now + 1, now + 1);
 
+    addPoolRoutes(db, 'default', ['k1', 'k2']);
     const k1Obj = db.query('SELECT * FROM upstream_keys WHERE id = ?').get('k1');
     markKeyCooldown(k1Obj, '60');
 
@@ -103,6 +108,7 @@ describe('Upstream Key Pooling & Failover', () => {
       VALUES ('k-good', 'default', 'openai', 'Good Key', 'https://api.openai.com/v1', ?, 1, ?, ?)
     `).run(goodKey, now + 1, now + 1);
 
+    addPoolRoutes(db, 'default', ['k-bad', 'k-good']);
     const selected = selectKeyFromPool('default');
     expect(selected).not.toBeNull();
     expect(selected?.key.id).toBe('k-good');
@@ -130,6 +136,9 @@ describe('Upstream Key Pooling & Failover', () => {
       INSERT INTO upstream_keys (id, pool_id, provider, name, base_url, encrypted_key, is_active, created_at, updated_at)
       VALUES ('k-p2', 'fallback-pool', 'openai', 'Fallback Key', 'https://api.openai.com/v1', ?, 1, ?, ?)
     `).run(key2, now + 1, now + 1);
+
+    addPoolRoutes(db, 'fast-pool', ['k-p1']);
+    addPoolRoutes(db, 'fallback-pool', ['k-p2']);
 
     // Initial selection from ['fast-pool', 'fallback-pool'] selects from fast-pool
     const first = selectKeyFromPools(['fast-pool', 'fallback-pool']);

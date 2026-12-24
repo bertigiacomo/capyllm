@@ -1,18 +1,5 @@
 import { z } from 'zod';
 
-export const ProviderEnum = z.enum([
-  'openai',
-  'gemini',
-  'groq',
-  'mistral',
-  'deepseek',
-  'openrouter',
-  'together',
-  'ollama',
-  'jev',
-  'custom',
-]);
-
 export const ApiSchemaEnum = z.enum([
   'chat_completions',
   'responses',
@@ -27,11 +14,12 @@ export const CreateUpstreamKeySchema = z.object({
   api_key: z.string().trim().min(1, 'api_key is required'),
   pool_id: z.string().trim().optional().nullable(),
   is_free_tier: z.union([z.boolean(), z.number()]).optional().default(false),
+  data_training: z.enum(['yes', 'no', 'unknown']).optional(),
   daily_token_limit: z.number().int().min(0).optional().default(0),
   budget_type: z.enum(['usd', 'tokens']).optional().default('tokens'),
   budget_cadence: z.enum(['daily', 'weekly', 'monthly', 'one-shot']).optional().default('daily'),
   budget_limit: z.number().nonnegative().optional().default(0),
-  api_schema: ApiSchemaEnum.optional().default('chat_completions'),
+  api_schema: ApiSchemaEnum.optional(),
   supported_schemas: z.union([z.array(z.string()), z.string()]).optional().nullable(),
   custom_schema_config: z.string().trim().optional().nullable(),
 });
@@ -44,6 +32,7 @@ export const UpdateUpstreamKeySchema = z.object({
   pool_id: z.string().trim().optional().nullable(),
   is_active: z.union([z.boolean(), z.number()]).optional(),
   is_free_tier: z.union([z.boolean(), z.number()]).optional(),
+  data_training: z.enum(['yes', 'no', 'unknown']).optional(),
   daily_token_limit: z.number().int().min(0).optional(),
   budget_type: z.enum(['usd', 'tokens']).optional(),
   budget_cadence: z.enum(['daily', 'weekly', 'monthly', 'one-shot']).optional(),
@@ -96,6 +85,9 @@ export const SetPoolRoutesSchema = z.object({
     upstream_key_id: z.string().trim().min(1, 'upstream_key_id is required'),
     priority: z.number().int().nonnegative().default(0),
     model_pattern: z.string().trim().optional().default('*'),
+    target_model: z.string().trim().max(200)
+      .refine((v) => !/[*?]/.test(v), 'target_model must be a single model name, without wildcards')
+      .optional().nullable(),
     token_limit: z.number().int().nonnegative().optional().default(0),
     cost_limit: z.number().nonnegative().optional().default(0),
     reasoning_effort: z.string().trim().optional().nullable(),
@@ -106,6 +98,8 @@ export const CreateVirtualKeySchema = z.object({
   name: z.string().trim().min(1, 'Key name is required'),
   pool_id: z.string().trim().optional().nullable(),
   rate_limit_rpm: z.number().int().nonnegative().optional().default(0),
+  rate_limit_tpm: z.number().int().nonnegative().optional().default(0),
+  expires_at: z.number().int().nonnegative().optional().nullable(),
   budget_type: BudgetTypeEnum.optional().default('tokens'),
   budget_cadence: BudgetCadenceEnum.optional().default('daily'),
   budget_limit: z.number().nonnegative().optional().default(0),
@@ -113,12 +107,15 @@ export const CreateVirtualKeySchema = z.object({
   allowed_pools: z.union([z.array(z.string()), z.string()]).optional().nullable(),
   allowed_models: z.union([z.array(z.string()), z.string()]).optional().nullable(),
   include_metadata: z.union([z.boolean(), z.number()]).optional().default(true),
+  save_responses: z.union([z.boolean(), z.number()]).optional().default(true),
 });
 
 export const UpdateVirtualKeySchema = z.object({
   name: z.string().trim().min(1).optional(),
   pool_id: z.string().trim().optional().nullable(),
   rate_limit_rpm: z.number().int().nonnegative().optional(),
+  rate_limit_tpm: z.number().int().nonnegative().optional(),
+  expires_at: z.number().int().nonnegative().optional().nullable(),
   budget_type: BudgetTypeEnum.optional(),
   budget_cadence: BudgetCadenceEnum.optional(),
   budget_limit: z.number().nonnegative().optional(),
@@ -127,6 +124,7 @@ export const UpdateVirtualKeySchema = z.object({
   allowed_pools: z.union([z.array(z.string()), z.string()]).optional().nullable(),
   allowed_models: z.union([z.array(z.string()), z.string()]).optional().nullable(),
   include_metadata: z.union([z.boolean(), z.number()]).optional(),
+  save_responses: z.union([z.boolean(), z.number()]).optional(),
 });
 
 export const SetupOptionsSchema = z.object({

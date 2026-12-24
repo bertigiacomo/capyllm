@@ -8,6 +8,7 @@ import {
   recordPoolSpend,
 } from './pool';
 import { logRequestAsync } from './logger';
+import { storedErrorLabel } from './upstream_errors';
 import { sanitizeErrorMessage } from '../crypto';
 import type { VirtualKey } from '../db';
 
@@ -178,8 +179,13 @@ export async function handleJevRelay(c: Context, options: JevRelayOptions) {
       }
 
       const responseHeaders = new Headers();
-      responseHeaders.set('x-capy-key-id', selected.key.id);
-      responseHeaders.set('x-capy-provider', selected.key.provider);
+      const includeMetadata = options.virtualKey
+        ? options.virtualKey.include_metadata !== 0 && (options.virtualKey.include_metadata as any) !== false
+        : true;
+      if (includeMetadata) {
+        responseHeaders.set('x-capy-key-id', selected.key.id);
+        responseHeaders.set('x-capy-provider', selected.key.provider);
+      }
       responseHeaders.set('x-capy-latency-ms', latency.toString());
 
       logRequestAsync({
@@ -194,17 +200,14 @@ export async function handleJevRelay(c: Context, options: JevRelayOptions) {
         costUsd: 0,
         latencyMs: latency,
         statusCode: upstreamRes.status,
-        errorMessage: upstreamRes.ok ? null : sanitizeErrorMessage(resJson?.error?.message || 'Upstream Jev error'),
+        errorMessage: upstreamRes.ok ? null : storedErrorLabel(upstreamRes.status, resJson),
         streamed: false,
         aborted: false,
         endpoint: `/v1${options.endpoint}`,
       });
 
       if (resJson && typeof resJson === 'object') {
-        const shouldIncludeMetadata = options.virtualKey
-          ? options.virtualKey.include_metadata !== 0 && (options.virtualKey.include_metadata as any) !== false
-          : true;
-        if (shouldIncludeMetadata) {
+        if (includeMetadata) {
           resJson.capy_meta = {
             key_id: selected.key.id,
             provider: selected.key.provider,
@@ -237,7 +240,8 @@ export async function handleJevRelay(c: Context, options: JevRelayOptions) {
           aborted: true,
           endpoint: `/v1${options.endpoint}`,
         });
-        return c.text('Client disconnected', 499);
+        // 499 (client closed request) is not in Hono's status type; nobody reads this response anyway
+        return new Response('Client disconnected', { status: 499 });
       }
       lastErrorMsg = sanitizeErrorMessage(err.message || 'Jev relay fetch error');
       markKeyError(selected.key.id, lastErrorMsg);

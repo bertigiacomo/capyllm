@@ -1,3 +1,4 @@
+import { addPoolRoutes } from './helpers';
 import { describe, it, expect, beforeEach } from 'bun:test';
 import { discoverModelsForProvider, PROVIDER_PRESETS } from '../src/engine/discovery';
 import { initDatabase, getDatabase, closeDatabase } from '../src/db';
@@ -35,7 +36,7 @@ describe('Zero-Token Model Discovery & Presets', () => {
 
   it('handles mock OpenAI models endpoint (0 tokens)', async () => {
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = async (url: any, opts: any) => {
+    globalThis.fetch = (async (url: any, opts: any) => {
       expect(String(url)).toContain('/models');
       expect(opts.headers.Authorization).toBe('Bearer sk-test-key');
       return new Response(
@@ -49,7 +50,7 @@ describe('Zero-Token Model Discovery & Presets', () => {
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
-    };
+    }) as typeof fetch;
 
     try {
       const res = await discoverModelsForProvider('openai', 'https://api.openai.com/v1', 'sk-test-key');
@@ -63,7 +64,7 @@ describe('Zero-Token Model Discovery & Presets', () => {
 
   it('handles mock Google Gemini native models endpoint (0 tokens)', async () => {
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = async (url: any) => {
+    globalThis.fetch = (async (url: any) => {
       return new Response(
         JSON.stringify({
           models: [
@@ -74,7 +75,7 @@ describe('Zero-Token Model Discovery & Presets', () => {
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
-    };
+    }) as typeof fetch;
 
     try {
       const res = await discoverModelsForProvider(
@@ -109,13 +110,16 @@ describe('Zero-Token Model Discovery & Presets', () => {
       now
     );
 
+    db.query("INSERT INTO pools (id, name, created_at, updated_at) VALUES ('default', 'Default', ?, ?)").run(now, now);
+    addPoolRoutes(db, 'default', ['key-1']);
+
     // Insert virtual key (CapyKey)
     const { generateVirtualKey } = await import('../src/crypto');
     const vk = generateVirtualKey();
     db.query(`
       INSERT INTO virtual_keys (
-        id, name, key_hash, key_prefix, rate_limit_rpm, budget_monthly_usd, current_spend_usd, spend_reset_at, allowed_pools, allowed_models, is_active, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 0, 0, 0, ?, NULL, NULL, 1, ?, ?)
+        id, name, key_hash, key_prefix, rate_limit_rpm, budget_monthly_usd, current_spend_usd, spend_reset_at, pool_id, allowed_models, is_active, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 0, 0, 0, ?, 'default', NULL, 1, ?, ?)
     `).run('vk-1', 'Test CapyKey', vk.keyHash, vk.keyPrefix, now, now, now);
 
     const res = await app.request('/v1/models', {

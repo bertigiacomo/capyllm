@@ -1,11 +1,8 @@
+import { recordRunningVersion } from './services/update_notice';
 import { Database } from 'bun:sqlite';
-import { drizzle, type BunSQLiteDatabase } from 'drizzle-orm/bun-sqlite';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import * as schema from './db/schema';
-
-export { schema };
-export * from './db/schema';
+import { runMigrations } from './db/migrate';
 
 export interface User {
   id: string;
@@ -56,7 +53,8 @@ export interface PoolRoute {
   pool_id: string;
   upstream_key_id: string;
   priority: number;
-  model_pattern: string;
+  model_pattern: string; // public model name(s) requested by clients, wildcards allowed
+  target_model?: string | null; // model called on the provider; null = the requested model
   token_limit: number;
   current_tokens: number;
   cost_limit: number;
@@ -74,6 +72,7 @@ export interface UpstreamKey {
   encrypted_key: string;
   is_active: number; // 0 or 1
   is_free_tier?: number; // 0 or 1
+  data_training?: 'yes' | 'no' | 'unknown'; // may the provider train on the data sent with this key?
   cooldown_until: number; // unix timestamp ms
   fail_count: number;
   last_error: string | null;
@@ -106,6 +105,8 @@ export interface VirtualKey {
   key_prefix: string;
   pool_id?: string | null;
   rate_limit_rpm: number;
+  rate_limit_tpm: number; // 0 = unlimited
+  expires_at: number | null; // epoch ms, null = never expires
   budget_type: BudgetType;
   budget_cadence: BudgetCadence;
   budget_limit: number;
@@ -115,6 +116,7 @@ export interface VirtualKey {
   spend_reset_at: number;
   allowed_pools: string | null; // JSON array of pool IDs or null
   allowed_models: string | null; // JSON array of model names or null
+  save_responses: number; // 1 = keep the complete answers (encrypted), 0 = numbers only
   include_metadata: number; // 0 = false (pure vanilla OpenAI JSON), 1 = true (inject capy_meta)
   is_active: number;
   created_at: number;
@@ -184,6 +186,69 @@ export function calculateNextResetAt(cadence: BudgetCadence, fromTime = Date.now
   return target.getTime();
 }
 
+/**
+ * Start of the current "budget day": the most recent daily reset boundary
+ * (server local time, at the configured reset hour) that is <= fromTime.
+ */
+export function getBudgetDayStart(fromTime = Date.now(), resetHour?: number): number {
+  const h = resetHour !== undefined ? resetHour : getDailyResetHour();
+  const d = new Date(fromTime);
+  const start = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, 0, 0, 0);
+  if (start.getTime() > fromTime) {
+    start.setDate(start.getDate() - 1);
+  }
+  return start.getTime();
+}
+
+/**
+ * Zero every periodic budget counter whose reset time has passed. Counters were
+ * previously reset lazily, only when a request touched the key, so idle keys kept
+ * reporting stale usage in the admin dashboard. Safe to call often (cheap UPDATEs
+ * guarded by the reset timestamp). One-shot budgets (reset_at = 0) are untouched.
+ */
+export function resetExpiredBudgets(now = Date.now()): void {
+  const db = getDatabase();
+  const resetHour = getDailyResetHour();
+
+  const cadences = ['daily', 'weekly', 'monthly'] as const;
+
+  const sweep = (table: string, defaultCadence: string, extraSet: string) => {
+    const rows = db.query(
+      `SELECT id, budget_cadence FROM ${table} WHERE spend_reset_at > 0 AND spend_reset_at <= ?`
+    ).all(now) as Array<{ id: string; budget_cadence: string | null }>;
+    for (const r of rows) {
+      const cadence = (r.budget_cadence || defaultCadence) as BudgetCadence;
+      if (cadence === 'one-shot' || !cadences.includes(cadence as any)) continue;
+      const next = calculateNextResetAt(cadence, now, resetHour);
+      db.query(
+        `UPDATE ${table} SET current_spend_tokens = 0, current_spend_usd = 0, ${extraSet} spend_reset_at = ?, updated_at = ? WHERE id = ?`
+      ).run(next, now, r.id);
+    }
+  };
+
+  try {
+    // upstream keys also mirror the reset into the legacy daily columns
+    const keys = db.query(
+      'SELECT id, budget_cadence FROM upstream_keys WHERE spend_reset_at > 0 AND spend_reset_at <= ?'
+    ).all(now) as Array<{ id: string; budget_cadence: string | null }>;
+    for (const k of keys) {
+      const cadence = (k.budget_cadence || 'daily') as BudgetCadence;
+      if (cadence === 'one-shot') continue;
+      const next = calculateNextResetAt(cadence, now, resetHour);
+      db.query(`
+        UPDATE upstream_keys
+        SET current_spend_tokens = 0, current_spend_usd = 0, current_daily_tokens = 0,
+            spend_reset_at = ?, daily_tokens_reset_at = ?, updated_at = ?
+        WHERE id = ?
+      `).run(next, next, now, k.id);
+    }
+    sweep('pools', 'daily', '');
+    sweep('virtual_keys', 'monthly', '');
+  } catch (err) {
+    console.error('[CapyLLM] resetExpiredBudgets failed:', err);
+  }
+}
+
 export interface ModelPricing {
   id: string;
   model: string;
@@ -232,7 +297,12 @@ export interface RequestLog {
 }
 
 let dbInstance: Database | null = null;
-let drizzleInstance: BunSQLiteDatabase<typeof schema> | null = null;
+let dbInstancePath: string | null = null;
+
+/** Path of the open database file (':memory:' in tests). */
+export function getDatabasePath(): string | null {
+  return dbInstancePath;
+}
 
 export function initDatabase(customPath?: string): Database {
   const dbPath = customPath || process.env.CAPY_DB_PATH || process.env.DATABASE_URL || './data/capyllm.db';
@@ -252,311 +322,15 @@ export function initDatabase(customPath?: string): Database {
   db.run('PRAGMA synchronous = NORMAL;');
   db.run('PRAGMA foreign_keys = ON;');
 
-  // Migrations
-  db.run(`
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      email TEXT UNIQUE NOT NULL,
-      role TEXT NOT NULL DEFAULT 'user',
-      created_at INTEGER NOT NULL
-    );
-  `);
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS passkey_credentials (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      public_key TEXT NOT NULL,
-      counter INTEGER NOT NULL DEFAULT 0,
-      device_type TEXT,
-      backed_up INTEGER NOT NULL DEFAULT 0,
-      transports TEXT,
-      created_at INTEGER NOT NULL
-    );
-  `);
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS user_invites (
-      id TEXT PRIMARY KEY,
-      email TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'user',
-      token TEXT UNIQUE NOT NULL,
-      expires_at INTEGER NOT NULL,
-      used_at INTEGER,
-      created_at INTEGER NOT NULL
-    );
-  `);
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS pools (
-      id TEXT PRIMARY KEY,
-      name TEXT UNIQUE NOT NULL,
-      description TEXT,
-      budget_type TEXT NOT NULL DEFAULT 'tokens',
-      budget_cadence TEXT NOT NULL DEFAULT 'daily',
-      budget_limit REAL DEFAULT 0,
-      current_spend_tokens INTEGER NOT NULL DEFAULT 0,
-      current_spend_usd REAL NOT NULL DEFAULT 0,
-      spend_reset_at INTEGER NOT NULL DEFAULT 0,
-      allow_cross_model_fallback INTEGER NOT NULL DEFAULT 0,
-      reasoning_policy TEXT NOT NULL DEFAULT 'inherit',
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-  `);
-
-  // Migrations for pools budget fields
-  try { db.run("ALTER TABLE pools ADD COLUMN budget_type TEXT NOT NULL DEFAULT 'tokens';"); } catch {}
-  try { db.run("ALTER TABLE pools ADD COLUMN budget_cadence TEXT NOT NULL DEFAULT 'daily';"); } catch {}
-  try { db.run("ALTER TABLE pools ADD COLUMN budget_limit REAL DEFAULT 0;"); } catch {}
-  try { db.run("ALTER TABLE pools ADD COLUMN current_spend_tokens INTEGER NOT NULL DEFAULT 0;"); } catch {}
-  try { db.run("ALTER TABLE pools ADD COLUMN current_spend_usd REAL NOT NULL DEFAULT 0;"); } catch {}
-  try { db.run("ALTER TABLE pools ADD COLUMN spend_reset_at INTEGER NOT NULL DEFAULT 0;"); } catch {}
-  try { db.run("ALTER TABLE pools ADD COLUMN allow_cross_model_fallback INTEGER NOT NULL DEFAULT 0;"); } catch {}
-  try { db.run("ALTER TABLE pools ADD COLUMN reasoning_policy TEXT NOT NULL DEFAULT 'inherit';"); } catch {}
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS upstream_keys (
-      id TEXT PRIMARY KEY,
-      pool_id TEXT,
-      provider TEXT NOT NULL,
-      name TEXT NOT NULL,
-      base_url TEXT NOT NULL,
-      encrypted_key TEXT NOT NULL,
-      is_active INTEGER NOT NULL DEFAULT 1,
-      cooldown_until INTEGER DEFAULT 0,
-      fail_count INTEGER NOT NULL DEFAULT 0,
-      last_error TEXT,
-      discovered_models TEXT,
-      api_schema TEXT NOT NULL DEFAULT 'chat_completions',
-      supported_schemas TEXT NOT NULL DEFAULT '["chat_completions","responses","embeddings","decision"]',
-      custom_schema_config TEXT,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-  `);
-
-  // Migrate columns for upstream_keys
-  try { db.run('ALTER TABLE upstream_keys ADD COLUMN discovered_models TEXT;'); } catch {}
-  try { db.run("ALTER TABLE upstream_keys ADD COLUMN api_schema TEXT NOT NULL DEFAULT 'chat_completions';"); } catch {}
-  try { db.run("ALTER TABLE upstream_keys ADD COLUMN supported_schemas TEXT NOT NULL DEFAULT '[\"chat_completions\",\"responses\",\"embeddings\",\"decision\"]';"); } catch {}
-  try { db.run('ALTER TABLE upstream_keys ADD COLUMN custom_schema_config TEXT;'); } catch {}
-
-  // Junction table: pool_routes (N:N relationship between pools and upstream keys with priority, pattern & per-route limits)
-  db.run(`
-    CREATE TABLE IF NOT EXISTS pool_routes (
-      id TEXT PRIMARY KEY,
-      pool_id TEXT NOT NULL REFERENCES pools(id) ON DELETE CASCADE,
-      upstream_key_id TEXT NOT NULL REFERENCES upstream_keys(id) ON DELETE CASCADE,
-      priority INTEGER NOT NULL DEFAULT 0,
-      model_pattern TEXT NOT NULL DEFAULT '*',
-      token_limit INTEGER NOT NULL DEFAULT 0,
-      current_tokens INTEGER NOT NULL DEFAULT 0,
-      cost_limit REAL NOT NULL DEFAULT 0,
-      current_cost REAL NOT NULL DEFAULT 0,
-      reasoning_effort TEXT,
-      created_at INTEGER NOT NULL
-    );
-  `);
-
-  try { db.run('ALTER TABLE pool_routes ADD COLUMN token_limit INTEGER NOT NULL DEFAULT 0;'); } catch {}
-  try { db.run('ALTER TABLE pool_routes ADD COLUMN current_tokens INTEGER NOT NULL DEFAULT 0;'); } catch {}
-  try { db.run('ALTER TABLE pool_routes ADD COLUMN cost_limit REAL NOT NULL DEFAULT 0;'); } catch {}
-  try { db.run('ALTER TABLE pool_routes ADD COLUMN current_cost REAL NOT NULL DEFAULT 0;'); } catch {}
-  try { db.run('ALTER TABLE pool_routes ADD COLUMN reasoning_effort TEXT;'); } catch {}
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS virtual_keys (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      key_hash TEXT UNIQUE NOT NULL,
-      key_prefix TEXT NOT NULL,
-      pool_id TEXT REFERENCES pools(id) ON DELETE SET NULL,
-      rate_limit_rpm INTEGER DEFAULT 0,
-      budget_type TEXT NOT NULL DEFAULT 'usd',
-      budget_cadence TEXT NOT NULL DEFAULT 'monthly',
-      budget_limit REAL DEFAULT 0,
-      budget_monthly_usd REAL DEFAULT 0,
-      current_spend_usd REAL NOT NULL DEFAULT 0,
-      current_spend_tokens INTEGER NOT NULL DEFAULT 0,
-      spend_reset_at INTEGER NOT NULL DEFAULT 0,
-      allowed_pools TEXT,
-      allowed_models TEXT,
-      include_metadata INTEGER NOT NULL DEFAULT 1,
-      is_active INTEGER NOT NULL DEFAULT 1,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-  `);
-
-  // Migrations for virtual_keys budget & pool extensions
-  try { db.run("ALTER TABLE virtual_keys ADD COLUMN pool_id TEXT REFERENCES pools(id) ON DELETE SET NULL;"); } catch {}
-  try { db.run("ALTER TABLE virtual_keys ADD COLUMN budget_type TEXT NOT NULL DEFAULT 'usd';"); } catch {}
-  try { db.run("ALTER TABLE virtual_keys ADD COLUMN budget_cadence TEXT NOT NULL DEFAULT 'monthly';"); } catch {}
-  try { db.run("ALTER TABLE virtual_keys ADD COLUMN budget_limit REAL DEFAULT 0;"); } catch {}
-  try { db.run("ALTER TABLE virtual_keys ADD COLUMN current_spend_tokens INTEGER NOT NULL DEFAULT 0;"); } catch {}
-  try { db.run("ALTER TABLE virtual_keys ADD COLUMN include_metadata INTEGER NOT NULL DEFAULT 1;"); } catch {}
-  try { db.run("UPDATE virtual_keys SET budget_limit = budget_monthly_usd WHERE budget_limit = 0 AND budget_monthly_usd > 0;"); } catch {}
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS request_logs (
-      id TEXT PRIMARY KEY,
-      virtual_key_id TEXT REFERENCES virtual_keys(id) ON DELETE SET NULL,
-      upstream_key_id TEXT REFERENCES upstream_keys(id) ON DELETE SET NULL,
-      pool_id TEXT,
-      provider TEXT NOT NULL,
-      model TEXT NOT NULL,
-      prompt_tokens INTEGER NOT NULL DEFAULT 0,
-      completion_tokens INTEGER NOT NULL DEFAULT 0,
-      total_tokens INTEGER NOT NULL DEFAULT 0,
-      cost_usd REAL NOT NULL DEFAULT 0,
-      latency_ms INTEGER NOT NULL DEFAULT 0,
-      ttft_ms INTEGER DEFAULT NULL,
-      status_code INTEGER NOT NULL DEFAULT 200,
-      error_message TEXT,
-      streamed INTEGER NOT NULL DEFAULT 0,
-      aborted INTEGER NOT NULL DEFAULT 0,
-      endpoint TEXT NOT NULL,
-      adaptation_meta TEXT,
-      created_at INTEGER NOT NULL
-    );
-  `);
-
   try {
-    db.run('ALTER TABLE request_logs ADD COLUMN adaptation_meta TEXT;');
-  } catch {}
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS model_pricing (
-      id TEXT PRIMARY KEY,
-      model TEXT NOT NULL,
-      provider TEXT,
-      upstream_key_id TEXT REFERENCES upstream_keys(id) ON DELETE CASCADE,
-      capy_key_id TEXT REFERENCES virtual_keys(id) ON DELETE CASCADE,
-      prompt_price_per_1m REAL NOT NULL DEFAULT 0,
-      completion_price_per_1m REAL NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-  `);
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS telegram_settings (
-      id TEXT PRIMARY KEY,
-      is_enabled INTEGER NOT NULL DEFAULT 0,
-      bot_token_encrypted TEXT,
-      chat_id TEXT,
-      notify_on_budget_warning INTEGER NOT NULL DEFAULT 1,
-      notify_on_budget_exceeded INTEGER NOT NULL DEFAULT 1,
-      notify_on_key_cooldown INTEGER NOT NULL DEFAULT 1,
-      notify_on_key_error INTEGER NOT NULL DEFAULT 1,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-  `);
-
-  // Migrations for upstream_keys & virtual_keys
-  try {
-    db.run('ALTER TABLE upstream_keys ADD COLUMN is_free_tier INTEGER NOT NULL DEFAULT 0;');
-  } catch {}
-  try {
-    db.run('ALTER TABLE upstream_keys ADD COLUMN daily_token_limit INTEGER NOT NULL DEFAULT 0;');
-  } catch {}
-  try {
-    db.run('ALTER TABLE upstream_keys ADD COLUMN current_daily_tokens INTEGER NOT NULL DEFAULT 0;');
-  } catch {}
-  try {
-    db.run('ALTER TABLE upstream_keys ADD COLUMN daily_tokens_reset_at INTEGER NOT NULL DEFAULT 0;');
-  } catch {}
-  try {
-    db.run("ALTER TABLE upstream_keys ADD COLUMN budget_type TEXT NOT NULL DEFAULT 'tokens';");
-  } catch {}
-  try {
-    db.run("ALTER TABLE upstream_keys ADD COLUMN budget_cadence TEXT NOT NULL DEFAULT 'daily';");
-  } catch {}
-  try {
-    db.run('ALTER TABLE upstream_keys ADD COLUMN budget_limit REAL DEFAULT 0;');
-  } catch {}
-  try {
-    db.run('ALTER TABLE upstream_keys ADD COLUMN current_spend_tokens INTEGER NOT NULL DEFAULT 0;');
-  } catch {}
-  try {
-    db.run('ALTER TABLE upstream_keys ADD COLUMN current_spend_usd REAL NOT NULL DEFAULT 0;');
-  } catch {}
-  try {
-    db.run('ALTER TABLE upstream_keys ADD COLUMN spend_reset_at INTEGER NOT NULL DEFAULT 0;');
-  } catch {}
-  try {
-    db.run(`
-      UPDATE upstream_keys
-      SET budget_limit = daily_token_limit,
-          current_spend_tokens = current_daily_tokens,
-          spend_reset_at = daily_tokens_reset_at
-      WHERE (budget_limit IS NULL OR budget_limit = 0) AND daily_token_limit > 0;
-    `);
-  } catch {}
-  try {
-    db.run('ALTER TABLE virtual_keys ADD COLUMN last_budget_warning_at INTEGER NOT NULL DEFAULT 0;');
-  } catch {}
-  try {
-    db.run('ALTER TABLE virtual_keys ADD COLUMN last_budget_exceeded_at INTEGER NOT NULL DEFAULT 0;');
-  } catch {}
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS system_settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-  `);
-
-  // Indexes for high performance
-  db.run('CREATE INDEX IF NOT EXISTS idx_virtual_keys_hash ON virtual_keys(key_hash);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_virtual_keys_pool ON virtual_keys(pool_id);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_upstream_keys_pool ON upstream_keys(pool_id);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_pool_routes_pool ON pool_routes(pool_id);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_pool_routes_pool_priority ON pool_routes(pool_id, priority ASC);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_pool_routes_key ON pool_routes(upstream_key_id);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_request_logs_virtual_key ON request_logs(virtual_key_id);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_request_logs_upstream_key ON request_logs(upstream_key_id);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_request_logs_pool ON request_logs(pool_id);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs(provider);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_passkey_credentials_user_id ON passkey_credentials(user_id);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_user_invites_token ON user_invites(token);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_model_pricing_model ON model_pricing(model);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_model_pricing_provider ON model_pricing(provider);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_model_pricing_upstream_key ON model_pricing(upstream_key_id);');
-  db.run('CREATE INDEX IF NOT EXISTS idx_model_pricing_capy_key ON model_pricing(capy_key_id);');
-
-  // One-time data migrations for pool_routes from existing upstream_keys
-  try {
-    const existingKeys = db.query("SELECT id, pool_id FROM upstream_keys WHERE pool_id IS NOT NULL AND pool_id != ''").all() as { id: string; pool_id: string }[];
-    for (const k of existingKeys) {
-      const exists = db.query('SELECT 1 FROM pool_routes WHERE pool_id = ? AND upstream_key_id = ?').get(k.pool_id, k.id);
-      if (!exists) {
-        db.query('INSERT INTO pool_routes (id, pool_id, upstream_key_id, priority, model_pattern, created_at) VALUES (?, ?, ?, 0, ?, ?)')
-          .run(crypto.randomUUID(), k.pool_id, k.id, '*', Date.now());
-      }
-    }
-  } catch {}
-
-  // One-time data migration for virtual_keys.pool_id from allowed_pools
-  try {
-    const vkeys = db.query("SELECT id, allowed_pools FROM virtual_keys WHERE pool_id IS NULL AND allowed_pools IS NOT NULL AND allowed_pools != ''").all() as { id: string; allowed_pools: string }[];
-    for (const vk of vkeys) {
-      try {
-        const poolsArr = JSON.parse(vk.allowed_pools);
-        if (Array.isArray(poolsArr) && poolsArr.length > 0 && poolsArr[0] !== '*') {
-          db.query('UPDATE virtual_keys SET pool_id = ? WHERE id = ?').run(poolsArr[0], vk.id);
-        }
-      } catch {}
-    }
-  } catch {}
+    recordRunningVersion(db, runMigrations(db, { dbPath }));
+  } catch (err) {
+    db.close();
+    throw err;
+  }
 
   dbInstance = db;
-  drizzleInstance = null;
+  dbInstancePath = dbPath;
   return db;
 }
 
@@ -567,18 +341,9 @@ export function getDatabase(): Database {
   return dbInstance;
 }
 
-export function getDrizzleDb(): BunSQLiteDatabase<typeof schema> {
-  const sqlite = getDatabase();
-  if (!drizzleInstance) {
-    drizzleInstance = drizzle(sqlite, { schema });
-  }
-  return drizzleInstance;
-}
-
 export function closeDatabase(): void {
   if (dbInstance) {
     dbInstance.close();
     dbInstance = null;
-    drizzleInstance = null;
   }
 }

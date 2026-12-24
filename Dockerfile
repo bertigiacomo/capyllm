@@ -2,48 +2,43 @@
 # Multi-stage Bun build for CapyLLM
 # ==========================================
 
-# Stage 1: Build Frontend
-FROM oven/bun:1-alpine AS frontend-builder
+# Stage 1: frontend bundle
+FROM oven/bun:1.3-alpine AS frontend-builder
 WORKDIR /app/frontend
 
-COPY frontend/package.json ./
-RUN bun install
+COPY frontend/package.json frontend/bun.lock ./
+RUN bun install --frozen-lockfile
 
 COPY frontend/ ./
 RUN bun run build
 
-# Stage 2: Server Dependencies & App
-FROM oven/bun:1-alpine AS runner
+# Stage 2: server
+FROM oven/bun:1.3-alpine AS runner
 WORKDIR /app
 
-# Install curl for healthcheck and deployment monitoring
-RUN apk add --no-cache curl
+# su-exec lets the entrypoint fix /data ownership as root, then drop to the bun user
+RUN apk add --no-cache su-exec
 
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV CAPY_DB_PATH=/data/capyllm.db
 
-# Copy backend dependencies
 COPY package.json bun.lock ./
-RUN bun install --production
+RUN bun install --production --frozen-lockfile
 
-# Copy backend sources
 COPY src ./src
-COPY drizzle ./drizzle
-COPY drizzle.config.ts ./
+COPY migrations ./migrations
 COPY tsconfig.json ./
 COPY docker-entrypoint.sh /docker-entrypoint.sh
-RUN chmod +x /docker-entrypoint.sh
-
-# Copy built frontend from stage 1
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
+RUN chmod 0755 /docker-entrypoint.sh && mkdir -p /data && chown bun:bun /data
 
-# Expose port and persistent volume for SQLite
 EXPOSE 3000
 VOLUME ["/data"]
 
-HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-  CMD curl -f http://localhost:3000/health || exit 1
+# No curl in the image: the health check uses Bun's fetch
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+  CMD ["bun", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
 
 ENTRYPOINT ["/docker-entrypoint.sh"]
-CMD ["bun", "run", "start"]
+CMD ["bun", "src/index.ts"]

@@ -51,7 +51,7 @@ describe('Model Normalization and Dynamic Reasoning Policies', () => {
     it('resolves namespaced model for OpenRouter from plain requested name', () => {
       // Without discovered models, uses snapshot / known heuristics
       expect(resolveModelForUpstream('gpt-4o', 'openrouter')).toBe('openai/gpt-4o');
-      expect(resolveModelForUpstream('claude-3-5-sonnet', 'openrouter')).toBe('anthropic/claude-3-5-sonnet');
+      expect(resolveModelForUpstream('claude-sonnet-5', 'openrouter')).toBe('anthropic/claude-sonnet-5');
       expect(resolveModelForUpstream('openai/gpt-4o', 'openrouter')).toBe('openai/gpt-4o');
 
       // With explicit discovered models list
@@ -255,7 +255,7 @@ describe('Model Normalization and Dynamic Reasoning Policies', () => {
       expect(adapted.max_completion_tokens).toBeUndefined();
     });
 
-    it('defaults uncataloged future models dynamically to modern frontier reality without model name regexes', () => {
+    it('fails open for uncataloged models: sampling and reasoning params pass through unchanged', () => {
       const payload = {
         model: 'future-quantum-preview-2027',
         messages: [{ role: 'user', content: 'hello' }],
@@ -265,9 +265,55 @@ describe('Model Normalization and Dynamic Reasoning Policies', () => {
 
       const adapted = adaptPayloadForTargetModel(payload, 'future-quantum-preview-2027', 'openai', 'inherit');
       expect(adapted.model).toBe('future-quantum-preview-2027');
-      expect(adapted.temperature).toBeUndefined();
-      expect(adapted.top_p).toBeUndefined();
-      expect(adapted.reasoning_effort).toBeUndefined();
+      expect(adapted.temperature).toBe(0.7);
+      expect(adapted.top_p).toBe(0.9);
+      const withReasoning = adaptPayloadForTargetModel({ ...payload, reasoning_effort: 'minimal', max_tokens: 50 }, 'future-quantum-preview-2027', 'openai', 'inherit');
+      expect(withReasoning.reasoning_effort).toBe('minimal');
+      expect(withReasoning.max_tokens).toBe(50);
+      expect(withReasoning.max_completion_tokens).toBeUndefined();
+    });
+  });
+
+  describe('2b. Unknown models: fail open for sampling, still enforce reasoning policy', () => {
+    const M = 'future-quantum-preview-2027';
+    const base = { model: M, messages: [{ role: 'user', content: 'hi' }], temperature: 0.7, top_p: 0.9 };
+
+    it('inherit passes reasoning params through', () => {
+      const a = adaptPayloadForTargetModel({ ...base, reasoning_effort: 'high', budget_tokens: 5000 }, M, 'openai', 'inherit');
+      expect(a.reasoning_effort).toBe('high');
+      expect(a.budget_tokens).toBe(5000);
+      expect(a.temperature).toBe(0.7);
+    });
+
+    it('none and fast strip client-sent reasoning params but keep sampling', () => {
+      for (const policy of ['none', 'fast']) {
+        const a = adaptPayloadForTargetModel({ ...base, reasoning_effort: 'high', thinking: { type: 'enabled', budget_tokens: 9000 }, budget_tokens: 9000 }, M, 'openai', policy);
+        expect(a.reasoning_effort).toBeUndefined();
+        expect(a.thinking).toBeUndefined();
+        expect(a.budget_tokens).toBeUndefined();
+        expect(a.temperature).toBe(0.7);
+        expect(a.top_p).toBe(0.9);
+      }
+    });
+
+    it('low, medium and high overwrite client-sent reasoning params with the policy value', () => {
+      const expected: Record<string, number> = { low: 2048, medium: 8192, high: 32000 };
+      for (const policy of ['low', 'medium', 'high']) {
+        const a = adaptPayloadForTargetModel({ ...base, reasoning_effort: 'high', thinking: { type: 'enabled', budget_tokens: 9999 }, budget_tokens: 9999 }, M, 'openai', policy);
+        expect(a.reasoning_effort).toBe(policy);
+        expect(a.thinking.budget_tokens).toBe(expected[policy]);
+        expect(a.budget_tokens).toBe(expected[policy]);
+        expect(a.temperature).toBe(0.7);
+      }
+    });
+
+    it('never injects reasoning params the client did not send', () => {
+      for (const policy of ['none', 'fast', 'low', 'medium', 'high']) {
+        const a = adaptPayloadForTargetModel({ ...base }, M, 'openai', policy);
+        expect(a.reasoning_effort).toBeUndefined();
+        expect(a.thinking).toBeUndefined();
+        expect(a.budget_tokens).toBeUndefined();
+      }
     });
   });
 
