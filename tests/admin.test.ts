@@ -1,3 +1,4 @@
+import { APP_VERSION } from '../src/version';
 import { describe, it, expect, beforeEach } from 'bun:test';
 import { app } from '../src/index';
 import { initDatabase } from '../src/db';
@@ -143,6 +144,45 @@ describe('Admin Endpoints & Role Protection', () => {
     expect(json.total_keys).toBeDefined();
   });
 
+  it('filters by_app and by_model breakdowns with the range query param', async () => {
+    const now = Date.now();
+    const old = now - 30 * 24 * 60 * 60 * 1000;
+    const ins = db.prepare(`
+      INSERT INTO request_logs (
+        id, provider, model, prompt_tokens, completion_tokens, total_tokens,
+        cost_usd, latency_ms, status_code, streamed, aborted, endpoint, created_at
+      ) VALUES (?, 'openai', ?, 10, 10, ?, 0, 100, 200, 0, 0, '/v1/chat/completions', ?)
+    `);
+    ins.run('rng-old', 'gpt-old', 1000, old);
+    ins.run('rng-new', 'gpt-new', 100, now);
+
+    const get = async (qs: string) => {
+      const res = await app.request('/api/admin/stats' + qs, { headers: { 'Cookie': adminCookie } });
+      expect(res.status).toBe(200);
+      return await res.json();
+    };
+
+    const all = await get('');
+    expect(all.by_model.length).toBe(2);
+    const allExplicit = await get('?range=all');
+    expect(allExplicit.by_model.length).toBe(2);
+    const bogus = await get('?range=nonsense');
+    expect(bogus.by_model.length).toBe(2);
+
+    const today = await get('?range=today');
+    expect(today.by_model.length).toBe(1);
+    expect(today.by_model[0].model).toBe('gpt-new');
+    expect(today.by_model[0].percentage).toBe(100);
+    expect(today.by_app.length).toBe(1);
+    expect(today.by_app[0].total_tokens).toBe(100);
+    // Headline aggregates are unaffected by range
+    expect(today.total_requests).toBe(2);
+
+    const week = await get('?range=7d');
+    expect(week.by_model.length).toBe(1);
+    expect(week.by_model[0].model).toBe('gpt-new');
+  });
+
   it('allows admin to CRUD custom model pricing rules', async () => {
     // 1. Create a pricing rule for gpt-6.1-astra
     const createRes = await app.request('/api/admin/pricing', {
@@ -219,7 +259,7 @@ describe('Admin Endpoints & Role Protection', () => {
     });
     expect(infoRes.status).toBe(200);
     const info = await infoRes.json();
-    expect(info.version).toBe('1.0.0');
+    expect(info.version).toBe(APP_VERSION);
     expect(info.bun_version).toBeDefined();
     expect(info.uptime_seconds).toBeGreaterThanOrEqual(0);
 

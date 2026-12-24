@@ -73,7 +73,7 @@ export const BudgetLimitControl: React.FC<BudgetLimitControlProps> = ({
             id={`${idPrefix}-amount`}
             type="number"
             min="0"
-            step={type === 'tokens' ? '1000' : '0.01'}
+            step={type === 'tokens' ? '1' : '0.01'}
             disabled={disabled}
             placeholder={t('budget.unlimited_placeholder')}
             value={limit === 0 ? '' : limit}

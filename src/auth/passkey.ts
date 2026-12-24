@@ -86,7 +86,7 @@ export async function verifyAuthentication(
   expectedChallenge: string,
   credential: {
     id: string;
-    publicKey: Uint8Array;
+    publicKey: Uint8Array<ArrayBuffer>;
     counter: number;
     transports?: any[];
   }

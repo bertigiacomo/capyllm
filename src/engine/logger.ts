@@ -4,6 +4,9 @@ import {
   notifyBudgetExceededAsync,
   notifyUpstreamKeyDailyLimitReachedAsync,
 } from './telegram';
+import { recordTokens } from './ratelimit';
+import { recordRequestMetrics } from './metrics';
+import { encryptSecret } from '../crypto';
 import crypto from 'node:crypto';
 
 export interface LogPayload {
@@ -23,7 +26,11 @@ export interface LogPayload {
   streamed: boolean;
   aborted: boolean;
   endpoint: string;
+  /** A failed try followed by another one (or by the final error) for the same client request. */
+  isAttempt?: boolean;
   adaptationMeta?: string | null;
+  /** Complete answer, only when the CapyKey keeps them. Stored encrypted. */
+  responseText?: string;
 }
 
 /**
@@ -31,6 +38,8 @@ export interface LogPayload {
  * Will not block client HTTP response.
  */
 export function logRequestAsync(payload: LogPayload): void {
+  recordRequestMetrics(payload);
+  recordTokens(payload.virtualKeyId, payload.totalTokens);
   queueMicrotask(() => {
     try {
       const db = getDatabase();
@@ -52,12 +61,12 @@ export function logRequestAsync(payload: LogPayload): void {
           id, virtual_key_id, upstream_key_id, pool_id, provider, model,
           prompt_tokens, completion_tokens, total_tokens, cost_usd,
           latency_ms, ttft_ms, status_code, error_message, streamed,
-          aborted, endpoint, adaptation_meta, created_at
+          aborted, endpoint, adaptation_meta, is_attempt, created_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
-          ?, ?, ?, ?
+          ?, ?, ?, ?, ?
         )
       `).run(
         id,
@@ -78,8 +87,13 @@ export function logRequestAsync(payload: LogPayload): void {
         payload.aborted ? 1 : 0,
         payload.endpoint,
         payload.adaptationMeta || null,
+        payload.isAttempt ? 1 : 0,
         now
       );
+
+      if (payload.responseText) {
+        db.query('INSERT INTO saved_responses (log_id, content, created_at) VALUES (?, ?, ?)').run(id, encryptSecret(payload.responseText), now);
+      }
 
       if (payload.virtualKeyId) {
         db.query(`
@@ -93,7 +107,7 @@ export function logRequestAsync(payload: LogPayload): void {
         // Check if budget thresholds (80% warning or 100% exceeded) were reached
         const updatedVk = db.query('SELECT * FROM virtual_keys WHERE id = ?').get(payload.virtualKeyId) as VirtualKey | null;
         if (updatedVk) {
-          const limit = updatedVk.budget_limit > 0 ? updatedVk.budget_limit : (updatedVk.budget_monthly_usd || 0);
+          const limit = updatedVk.budget_limit > 0 ? updatedVk.budget_limit : 0;
           const unit = updatedVk.budget_type || 'usd';
           const cadence = updatedVk.budget_cadence || 'monthly';
           const current = unit === 'tokens' ? updatedVk.current_spend_tokens : updatedVk.current_spend_usd;
@@ -111,18 +125,17 @@ export function logRequestAsync(payload: LogPayload): void {
       if (payload.upstreamKeyId) {
         db.query(`
           UPDATE upstream_keys
-          SET current_daily_tokens = current_daily_tokens + ?,
-              current_spend_tokens = current_spend_tokens + ?,
+          SET current_spend_tokens = current_spend_tokens + ?,
               current_spend_usd = current_spend_usd + ?,
               updated_at = ?
           WHERE id = ?
-        `).run(payload.totalTokens || 0, payload.totalTokens || 0, payload.costUsd || 0, now, payload.upstreamKeyId);
+        `).run(payload.totalTokens || 0, payload.costUsd || 0, now, payload.upstreamKeyId);
 
         const updatedUk = db.query('SELECT * FROM upstream_keys WHERE id = ?').get(payload.upstreamKeyId) as UpstreamKey | null;
         if (updatedUk) {
-          const limit = updatedUk.budget_limit && updatedUk.budget_limit > 0 ? updatedUk.budget_limit : (updatedUk.daily_token_limit || 0);
+          const limit = updatedUk.budget_limit && updatedUk.budget_limit > 0 ? updatedUk.budget_limit : 0;
           const unit = updatedUk.budget_type || 'tokens';
-          const current = unit === 'tokens' ? (updatedUk.current_spend_tokens || updatedUk.current_daily_tokens || 0) : (updatedUk.current_spend_usd || 0);
+          const current = unit === 'tokens' ? (updatedUk.current_spend_tokens || 0) : (updatedUk.current_spend_usd || 0);
 
           if (limit > 0 && current >= limit) {
             notifyUpstreamKeyDailyLimitReachedAsync(updatedUk, current, limit);

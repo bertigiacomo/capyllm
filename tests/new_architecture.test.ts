@@ -206,7 +206,7 @@ describe('New Architecture: Inference Pools, Cascaded Limits & Dynamic Schemas',
     `).run(generated.keyHash, generated.keyPrefix, now, now);
 
     let receivedBody: any = null;
-    let receivedCustomHeader: string | null = null;
+    let receivedCustomHeader = null as string | null;
 
     globalThis.fetch = (async (url: any, init: any) => {
       receivedBody = JSON.parse(init.body);
@@ -729,7 +729,7 @@ describe('New Architecture: Inference Pools, Cascaded Limits & Dynamic Schemas',
     expect(json.capy_meta.failover_history.length).toBe(1);
     expect(json.capy_meta.failover_history[0].provider).toBe('openrouter');
     expect(json.capy_meta.failover_history[0].status_code).toBe(429);
-    expect(json.capy_meta.failover_history[0].reason).toContain('Capacity exhausted');
+    expect(json.capy_meta.failover_history[0].reason).toBe('HTTP 429');
 
     // Verify BOTH the failed attempt and successful attempt were recorded in request_logs
     const logs: any[] = db.query(`
@@ -737,7 +737,7 @@ describe('New Architecture: Inference Pools, Cascaded Limits & Dynamic Schemas',
     `).all();
     expect(logs.length).toBe(2);
     expect(logs[0].status_code).toBe(429);
-    expect(logs[0].error_message).toContain('Capacity exhausted');
+    expect(logs[0].error_message).toBe('HTTP 429');
     expect(logs[1].status_code).toBe(200);
     expect(logs[1].provider).toBe('openai');
   });
@@ -876,7 +876,8 @@ describe('New Architecture: Inference Pools, Cascaded Limits & Dynamic Schemas',
   });
 
   it('filters upstream keys by supported_schemas (e.g. Chat vs Responses vs Embeddings vs Decision)', async () => {
-    const { keySupportsSchema, getAvailableKeysForPool } = await import('../src/engine/pool');
+    const { getAvailableKeysForPool } = await import('../src/engine/pool');
+    const { takesKind } = await import('../src/engine/request_kinds');
     const { encryptSecret } = await import('../src/crypto');
 
     const now = Date.now();
@@ -935,34 +936,6 @@ describe('New Architecture: Inference Pools, Cascaded Limits & Dynamic Schemas',
     expect(decKeyIds).toContain('key-schema-resp');
     expect(decKeyIds).toContain('key-schema-all');
     expect(decKeyIds).not.toContain('key-schema-chat');
-  });
-
-  it('integrates Drizzle ORM seamlessly over bun:sqlite with zero performance penalty', async () => {
-    const { getDrizzleDb, schema } = await import('../src/db');
-    const { eq } = await import('drizzle-orm');
-
-    const drizzleDb = getDrizzleDb();
-    expect(drizzleDb).toBeDefined();
-
-    const now = Date.now();
-    db.query(`INSERT INTO pools (id, name, created_at, updated_at) VALUES ('pool-drizzle-test', 'Pool Drizzle', ?, ?)`).run(now, now);
-    db.query(`
-      INSERT INTO upstream_keys (
-        id, provider, name, base_url, encrypted_key, is_active,
-        api_schema, supported_schemas, created_at, updated_at
-      ) VALUES ('key-drizzle-chat', 'openai', 'OpenAI Drizzle', 'https://api.openai.com/v1', 'enc-mock', 1, 'chat_completions', '["chat_completions"]', ?, ?)
-    `).run(now, now);
-
-    // Query pools using Drizzle ORM
-    const drizzlePools = drizzleDb.select().from(schema.pools).where(eq(schema.pools.id, 'pool-drizzle-test')).all();
-    expect(drizzlePools.length).toBe(1);
-    expect(drizzlePools[0].name).toBe('Pool Drizzle');
-
-    // Query upstream_keys using Drizzle ORM
-    const drizzleKeys = drizzleDb.select().from(schema.upstreamKeys).where(eq(schema.upstreamKeys.id, 'key-drizzle-chat')).all();
-    expect(drizzleKeys.length).toBe(1);
-    expect(drizzleKeys[0].provider).toBe('openai');
-    expect(drizzleKeys[0].supported_schemas).toBe('["chat_completions"]');
   });
 
   it('adapts payload and strips reasoning/temperature parameters based on target model capabilities', async () => {

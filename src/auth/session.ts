@@ -1,8 +1,13 @@
 import type { Context } from 'hono';
+import { getDatabase, type User } from '../db';
+import { isInsecureSecret, isTestRuntime, DEFAULT_COOKIE_SECRET } from '../crypto';
 import { getSignedCookie, setSignedCookie, deleteCookie } from 'hono/cookie';
 
 const SESSION_COOKIE_NAME = 'capy_session';
 const CHALLENGE_COOKIE_NAME = 'capy_challenge';
+
+/** Sessions end 7 days after sign-in, checked here and not only through the cookie's own expiry. */
+export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
 
 export interface SessionData {
   userId: string;
@@ -12,7 +17,14 @@ export interface SessionData {
 }
 
 export function getCookieSecret(): string {
-  return process.env.CAPY_COOKIE_SECRET || process.env.CAPY_MASTER_KEY || 'capyllm-default-session-secret-change-in-prod';
+  const secret = process.env.CAPY_COOKIE_SECRET || process.env.CAPY_MASTER_KEY;
+  if (isInsecureSecret(secret)) {
+    if (!isTestRuntime()) {
+      throw new Error('CAPY_COOKIE_SECRET is not set or uses a built-in/placeholder value or is shorter than 32 characters. Refusing to sign cookies with an insecure secret.');
+    }
+    return secret || DEFAULT_COOKIE_SECRET;
+  }
+  return secret as string;
 }
 
 export async function setChallengeCookie(c: Context, challenge: string): Promise<void> {
@@ -46,7 +58,7 @@ export async function setSessionCookie(c: Context, session: SessionData): Promis
     httpOnly: true,
     secure: isSecure,
     sameSite: 'Lax',
-    maxAge: 60 * 60 * 24 * 7, // 7 days
+    maxAge: SESSION_MAX_AGE_SECONDS,
   });
 }
 
@@ -57,9 +69,12 @@ export async function getSessionCookie(c: Context): Promise<SessionData | null> 
 
   try {
     const data = JSON.parse(val);
-    if (data && data.userId && data.email && data.role) {
-      return data as SessionData;
-    }
+    if (!data?.userId || typeof data.createdAt !== 'number') return null;
+    if (Date.now() - data.createdAt > SESSION_MAX_AGE_SECONDS * 1000) return null;
+    // Identity and role come from the database: a removed or demoted user loses access at once
+    const user = getDatabase().query('SELECT id, email, role FROM users WHERE id = ?').get(data.userId) as User | null;
+    if (!user) return null;
+    return { userId: user.id, email: user.email, role: user.role, createdAt: data.createdAt };
   } catch {}
   return null;
 }
@@ -70,6 +85,11 @@ export async function clearSessionCookie(c: Context): Promise<void> {
 
 export async function createTestSessionCookie(session: SessionData): Promise<string> {
   const { generateSignedCookie } = await import('hono/cookie');
+  // Sessions are checked against the users table, so a test session needs its user
+  if (isTestRuntime()) {
+    getDatabase().query('INSERT OR IGNORE INTO users (id, email, role, created_at) VALUES (?, ?, ?, ?)')
+      .run(session.userId, session.email, session.role, session.createdAt);
+  }
   const secret = getCookieSecret();
   const val = JSON.stringify(session);
   return await generateSignedCookie(SESSION_COOKIE_NAME, val, secret);

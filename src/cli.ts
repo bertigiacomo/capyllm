@@ -39,7 +39,7 @@ async function handleAddUser(email: string, isAdmin: boolean) {
     VALUES (?, ?, ?, ?, ?, NULL, ?)
   `).run(id, email, role, token, expiresAt, now);
 
-  const origin = process.env.CAPY_ORIGIN || 'http://localhost:3000';
+  const origin = process.env.CAPY_ORIGIN || `http://localhost:${process.env.PORT || 3000}`;
   const setupUrl = `${origin}/auth/setup?token=${token}`;
 
   console.log('\n=========================================');

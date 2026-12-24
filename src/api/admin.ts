@@ -1,3 +1,8 @@
+import { dismissUpdateNotice, getUpdateNotice } from '../services/update_notice';
+import { rmSync } from 'node:fs';
+import { bodyLimit } from 'hono/body-limit';
+import { RestoreError, restoreDatabase } from '../db/restore';
+import { setSessionCookie } from '../auth/session';
 import { Hono } from 'hono';
 import crypto from 'node:crypto';
 import { requireAdmin } from '../auth/middleware';
@@ -5,19 +10,24 @@ import {
   getDatabase,
   calculateNextResetAt,
   getDailyResetHour,
+  getBudgetDayStart,
+  resetExpiredBudgets,
   setSystemSetting,
   getSystemSetting,
   type UpstreamKey,
   type Pool,
   type VirtualKey,
   type RequestLog,
-  type ModelPricing,
-} from '../db';
+  type ModelPricing, getDatabasePath } from '../db';
 import { encryptSecret, decryptSecret, generateVirtualKey, maskKey, sanitizeErrorMessage } from '../crypto';
-import { resetKeyCooldown, resetPoolCounter, stripProviderPrefix } from '../engine/pool';
+import { clearFailureBreaker, clearModelCooldowns, clearRoundRobinCounters, anyModelCooldown, modelCooldownUntil, resetKeyCooldown, resetPoolCounter, singleModelOfPattern, stripProviderPrefix } from '../engine/pool';
 import { clearPricingCache } from '../engine/pricing';
-import { getTelegramConfig, saveTelegramSettings, testTelegramWebhook } from '../engine/telegram';
+import { getTelegramConfig, saveTelegramSettings, testTelegramWebhook, clearTelegramCache } from '../engine/telegram';
+import { discoverKinds, kindsOf, parseKinds } from '../engine/request_kinds';
 import { discoverModelsForProvider, PROVIDER_PRESETS, getAllModelsDevProviders } from '../engine/discovery';
+import { APP_VERSION } from '../version';
+import { getSchemaVersion } from '../db/migrate';
+import { getUpdateStatus } from '../services/update_check';
 import { getModelsDevCatalog, getEnrichedModelMetadata, getProviderLogoUrl } from '../services/models_dev';
 import {
   CreateUpstreamKeySchema,
@@ -37,7 +47,20 @@ import {
 export const adminRouter = new Hono();
 
 // Require admin for all /api/admin routes
+/** A new budget period starts counting now: without this a former one-shot budget would never reset. */
+function restartBudgetPeriod(table: 'upstream_keys' | 'pools' | 'virtual_keys', id: string, before: string | null | undefined, after: string): void {
+  if (before === after) return;
+  const next = calculateNextResetAt(after as any, Date.now());
+  const db = getDatabase();
+  db.query(`UPDATE ${table} SET spend_reset_at = ? WHERE id = ?`).run(next, id);
+  if (table === 'upstream_keys') db.query('UPDATE upstream_keys SET daily_tokens_reset_at = ? WHERE id = ?').run(next, id);
+}
+
 adminRouter.use('*', requireAdmin);
+// Everything but a restore is a small JSON document
+adminRouter.use('*', (c, next) => (c.req.path.endsWith('/system/restore') ? next() : bodyLimit({ maxSize: 2 * 1024 * 1024 })(c, next)));
+// Make sure expired periodic counters are zeroed before any admin read
+adminRouter.use('*', async (_c, next) => { resetExpiredBudgets(); await next(); });
 
 function normalizeArrayParam(val: any): string | null {
   if (val === undefined || val === null || val === '') return null;
@@ -106,18 +129,6 @@ adminRouter.get('/keys', (c) => {
       } catch {}
     }
 
-    let parsedSchemas: string[] = ['chat_completions', 'responses', 'embeddings', 'decision'];
-    if (k.supported_schemas) {
-      try {
-        const val = JSON.parse(k.supported_schemas);
-        if (Array.isArray(val) && val.length > 0) {
-          parsedSchemas = val;
-        }
-      } catch {}
-    } else if (k.api_schema) {
-      parsedSchemas = [k.api_schema];
-    }
-
     return {
       id: k.id,
       pool_id: k.pool_id,
@@ -127,22 +138,25 @@ adminRouter.get('/keys', (c) => {
       masked_key: '••••••••••••',
       is_active: k.is_active,
       is_free_tier: Boolean(k.is_free_tier),
-      daily_token_limit: k.daily_token_limit || 0,
-      current_daily_tokens: k.current_daily_tokens || 0,
-      daily_tokens_reset_at: k.daily_tokens_reset_at || 0,
-      budget_type: (k as any).budget_type || 'tokens',
-      budget_cadence: (k as any).budget_cadence || 'daily',
-      budget_limit: (k as any).budget_limit !== undefined ? (k as any).budget_limit : (k.daily_token_limit || 0),
-      current_spend_tokens: (k as any).current_spend_tokens || k.current_daily_tokens || 0,
-      current_spend_usd: (k as any).current_spend_usd || 0,
-      spend_reset_at: (k as any).spend_reset_at || k.daily_tokens_reset_at || 0,
+      data_training: k.data_training || 'unknown',
+      // daily_* fields kept for API compatibility, derived from the current budget columns
+      daily_token_limit: (k.budget_type || 'tokens') === 'tokens' ? (k.budget_limit || 0) : 0,
+      current_daily_tokens: k.current_spend_tokens || 0,
+      daily_tokens_reset_at: k.spend_reset_at || 0,
+      budget_type: k.budget_type || 'tokens',
+      budget_cadence: k.budget_cadence || 'daily',
+      budget_limit: k.budget_limit || 0,
+      current_spend_tokens: k.current_spend_tokens || 0,
+      current_spend_usd: k.current_spend_usd || 0,
+      spend_reset_at: k.spend_reset_at || 0,
       cooldown_until: k.cooldown_until,
       in_cooldown: k.cooldown_until > Date.now(),
+      model_cooldown: anyModelCooldown(k.id),
       fail_count: k.fail_count,
       last_error: k.last_error ? sanitizeErrorMessage(k.last_error) : null,
       discovered_models: parsedModels,
       api_schema: k.api_schema || 'chat_completions',
-      supported_schemas: parsedSchemas,
+      supported_schemas: kindsOf(k),
       custom_schema_config: k.custom_schema_config || null,
       created_at: k.created_at,
       updated_at: k.updated_at,
@@ -177,7 +191,12 @@ adminRouter.post('/keys', async (c) => {
   } = parsed.data;
 
   // Zero-token test & model discovery
-  const discovery = await discoverModelsForProvider(provider, base_url, api_key, 5000);
+  // What the administrator did not choose is asked to the provider
+  const chosenKinds = supported_schemas ? parseKinds(supported_schemas) : api_schema ? [api_schema] : null;
+  const [discovery, requestKinds] = await Promise.all([
+    discoverModelsForProvider(provider, base_url, api_key, 5000),
+    chosenKinds ?? discoverKinds(base_url, api_key),
+  ]);
   const discoveredModelsJson = discovery.success && discovery.models.length > 0
     ? JSON.stringify(discovery.models)
     : null;
@@ -195,23 +214,7 @@ adminRouter.post('/keys', async (c) => {
   const schemaType = api_schema || 'chat_completions';
   const customConfigStr = custom_schema_config || null;
 
-  let normalizedSchemas = ['chat_completions', 'responses', 'embeddings', 'decision'];
-  if (supported_schemas) {
-    if (Array.isArray(supported_schemas)) {
-      normalizedSchemas = supported_schemas.filter(Boolean);
-    } else if (typeof supported_schemas === 'string') {
-      try {
-        const parsed = JSON.parse(supported_schemas);
-        if (Array.isArray(parsed)) normalizedSchemas = parsed;
-        else normalizedSchemas = supported_schemas.split(',').map((s) => s.trim()).filter(Boolean);
-      } catch {
-        normalizedSchemas = supported_schemas.split(',').map((s) => s.trim()).filter(Boolean);
-      }
-    }
-  } else if (api_schema) {
-    normalizedSchemas = [api_schema];
-  }
-  const supportedSchemasJson = JSON.stringify(normalizedSchemas);
+  const supportedSchemasJson = JSON.stringify(requestKinds);
 
   // Validate pool_id exists before setting foreign key
   let validPoolId: string | null = null;
@@ -251,6 +254,8 @@ adminRouter.post('/keys', async (c) => {
     now
   );
 
+  if (parsed.data.data_training) db.query('UPDATE upstream_keys SET data_training = ? WHERE id = ?').run(parsed.data.data_training, id);
+
   // If validPoolId was specified, link in pool_routes automatically
   if (validPoolId) {
     const routeId = crypto.randomUUID();
@@ -284,7 +289,7 @@ adminRouter.post('/keys', async (c) => {
       fail_count: 0,
       discovered_models: discovery.models,
       api_schema: schemaType,
-      supported_schemas: normalizedSchemas,
+      supported_schemas: requestKinds,
       custom_schema_config: customConfigStr,
       created_at: now,
     },
@@ -321,42 +326,32 @@ adminRouter.patch('/keys/:id', async (c) => {
   const is_free_tier = d.is_free_tier !== undefined ? (d.is_free_tier ? 1 : 0) : existing.is_free_tier;
   const budget_type = d.budget_type !== undefined ? d.budget_type : ((existing as any).budget_type || 'tokens');
   const budget_cadence = d.budget_cadence !== undefined ? d.budget_cadence : ((existing as any).budget_cadence || 'daily');
-  let budget_limit = d.budget_limit !== undefined ? d.budget_limit : ((existing as any).budget_limit !== undefined ? (existing as any).budget_limit : (existing.daily_token_limit || 0));
+  // daily_token_limit is still accepted as an input alias of budget_limit
+  let budget_limit = d.budget_limit !== undefined ? d.budget_limit : (existing.budget_limit || 0);
   if (d.daily_token_limit !== undefined && d.budget_limit === undefined) {
     budget_limit = d.daily_token_limit;
   }
-  const daily_token_limit = budget_type === 'tokens' ? Math.floor(budget_limit) : (d.daily_token_limit !== undefined ? d.daily_token_limit : (existing.daily_token_limit || 0));
+  const daily_token_limit = budget_type === 'tokens' ? Math.floor(budget_limit) : 0;
   const api_schema = d.api_schema !== undefined ? d.api_schema : (existing.api_schema || 'chat_completions');
   const custom_schema_config = d.custom_schema_config !== undefined ? d.custom_schema_config : (existing.custom_schema_config || null);
 
-  let supported_schemas = existing.supported_schemas;
-  if (d.supported_schemas !== undefined) {
-    if (d.supported_schemas === null) {
-      supported_schemas = JSON.stringify(['chat_completions', 'responses', 'embeddings', 'decision']);
-    } else if (Array.isArray(d.supported_schemas)) {
-      supported_schemas = JSON.stringify(d.supported_schemas);
-    } else if (typeof d.supported_schemas === 'string') {
-      try {
-        const p = JSON.parse(d.supported_schemas);
-        supported_schemas = Array.isArray(p) ? JSON.stringify(p) : JSON.stringify([d.supported_schemas]);
-      } catch {
-        supported_schemas = JSON.stringify(d.supported_schemas.split(',').map((s) => s.trim()).filter(Boolean));
-      }
-    }
-  } else if (d.api_schema !== undefined && !existing.supported_schemas) {
-    supported_schemas = JSON.stringify([d.api_schema]);
+  // A saved key is only ever sent to the server it was entered for
+  if (!d.api_key && new URL(base_url).origin !== new URL(existing.base_url).origin) {
+    return c.json({ error: 'The address is on another server: enter the API key again' }, 400);
   }
-
-  let encrypted_key = existing.encrypted_key;
+  const encrypted_key = d.api_key ? encryptSecret(d.api_key) : existing.encrypted_key;
+  const chosenKinds = d.supported_schemas !== undefined ? parseKinds(d.supported_schemas) : d.api_schema ? [d.api_schema] : null;
   let discovered_models = existing.discovered_models;
+  let supported_schemas = chosenKinds ? JSON.stringify(chosenKinds) : existing.supported_schemas;
 
+  // Another account: what it offers is asked again
   if (d.api_key) {
-    encrypted_key = encryptSecret(d.api_key);
-    // Auto-discover models with new key
-    const discovery = await discoverModelsForProvider(provider, base_url, d.api_key, 4000);
-    if (discovery.success && discovery.models.length > 0) {
-      discovered_models = JSON.stringify(discovery.models);
-    }
+    const [discovery, kinds] = await Promise.all([
+      discoverModelsForProvider(provider, base_url, d.api_key, 4000),
+      chosenKinds ? null : discoverKinds(base_url, d.api_key, 4000),
+    ]);
+    if (discovery.success && discovery.models.length > 0) discovered_models = JSON.stringify(discovery.models);
+    if (kinds) supported_schemas = JSON.stringify(kinds);
   }
 
   const now = Date.now();
@@ -386,6 +381,19 @@ adminRouter.patch('/keys/:id', async (c) => {
     now,
     id
   );
+
+  restartBudgetPeriod('upstream_keys', id, (existing as any).budget_cadence || 'daily', budget_cadence);
+  if (d.data_training !== undefined) db.query('UPDATE upstream_keys SET data_training = ? WHERE id = ?').run(d.data_training, id);
+
+  // Assigning the key to another pool through the legacy pool_id field links it with a
+  // pool route right away, as on creation (this used to be repaired only at the next restart).
+  if (d.pool_id !== undefined && pool_id && pool_id !== existing.pool_id && db.query('SELECT 1 FROM pools WHERE id = ?').get(pool_id)) {
+    db.query(`
+      INSERT INTO pool_routes (id, pool_id, upstream_key_id, priority, model_pattern, created_at)
+      SELECT ?, ?, ?, 0, '*', ?
+      WHERE NOT EXISTS (SELECT 1 FROM pool_routes WHERE pool_id = ? AND upstream_key_id = ?)
+    `).run(crypto.randomUUID(), pool_id, id, now, pool_id, id);
+  }
 
   return c.json({ success: true });
 });
@@ -539,14 +547,22 @@ adminRouter.get('/pools', (c) => {
 
   const poolsWithRoutes = pools.map((p) => {
     const routes = db.query(`
-      SELECT r.id as route_id, r.priority, r.model_pattern, r.upstream_key_id,
+      SELECT r.id as route_id, r.priority, r.model_pattern, r.target_model, r.upstream_key_id,
              r.token_limit, r.current_tokens, r.cost_limit, r.current_cost, r.reasoning_effort,
-             k.name as upstream_key_name, k.provider, k.is_active, k.daily_token_limit, k.current_daily_tokens
+             k.name as upstream_key_name, k.provider, k.is_active, k.cooldown_until, k.last_error, k.data_training,
+             CASE WHEN k.budget_type = 'tokens' THEN k.budget_limit ELSE 0 END as daily_token_limit,
+             k.current_spend_tokens as current_daily_tokens
       FROM pool_routes r
       JOIN upstream_keys k ON k.id = r.upstream_key_id
       WHERE r.pool_id = ?
       ORDER BY r.priority ASC, r.created_at ASC
-    `).all(p.id);
+    `).all(p.id).map((r: any) => {
+      // A route is paused with its key, or alone when the limit concerns only its model
+      const model = r.target_model || singleModelOfPattern(r.model_pattern);
+      const until = Math.max(r.cooldown_until || 0, model ? modelCooldownUntil(r.upstream_key_id, model) : 0);
+      const paused = until > Date.now();
+      return { ...r, cooldown_until: paused ? until : 0, last_error: paused && r.last_error ? sanitizeErrorMessage(r.last_error) : null };
+    });
 
     return {
       ...p,
@@ -625,6 +641,7 @@ adminRouter.patch('/pools/:id', async (c) => {
     SET name = ?, description = ?, budget_type = ?, budget_cadence = ?, budget_limit = ?, allow_cross_model_fallback = ?, reasoning_policy = ?, updated_at = ?
     WHERE id = ?
   `).run(name, description, budget_type, budget_cadence, budget_limit, allow_cross_model_fallback, reasoning_policy, now, id);
+  restartBudgetPeriod('pools', id, existing.budget_cadence, budget_cadence);
 
   return c.json({ success: true });
 });
@@ -657,13 +674,15 @@ adminRouter.post('/pools/:id/routes', async (c) => {
       const tokLimit = r.token_limit !== undefined ? r.token_limit : (existing ? existing.token_limit : 0);
       const cstLimit = r.cost_limit !== undefined ? r.cost_limit : (existing ? existing.cost_limit : 0);
       const reasoningEffort = r.reasoning_effort !== undefined ? (r.reasoning_effort || null) : (existing ? (existing.reasoning_effort || null) : null);
+      // Omitted keeps the stored value (reorders send partial routes); null or '' clears it
+      const targetModel = r.target_model !== undefined ? (r.target_model || null) : (existing ? (existing.target_model || null) : null);
 
       db.query(`
         INSERT INTO pool_routes (
-          id, pool_id, upstream_key_id, priority, model_pattern,
+          id, pool_id, upstream_key_id, priority, model_pattern, target_model,
           token_limit, current_tokens, cost_limit, current_cost, reasoning_effort, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(routeId, poolId, r.upstream_key_id, r.priority, r.model_pattern || '*', tokLimit, curTokens, cstLimit, curCost, reasoningEffort, now);
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(routeId, poolId, r.upstream_key_id, r.priority, r.model_pattern || '*', targetModel, tokLimit, curTokens, cstLimit, curCost, reasoningEffort, now);
     }
     db.run('COMMIT;');
   } catch (err: any) {
@@ -714,9 +733,10 @@ adminRouter.get('/virtual-keys', (c) => {
   const db = getDatabase();
   const keys = db.query(`
     SELECT v.id, v.name, v.key_prefix, v.pool_id, p.name as pool_name, v.rate_limit_rpm,
+           v.rate_limit_tpm, v.expires_at,
            v.budget_type, v.budget_cadence, v.budget_limit, v.budget_monthly_usd,
            v.current_spend_usd, v.current_spend_tokens, v.spend_reset_at,
-           v.allowed_pools, v.allowed_models, v.is_active, v.created_at, v.updated_at
+           v.allowed_pools, v.allowed_models, v.include_metadata, v.save_responses, v.is_active, v.created_at, v.updated_at
     FROM virtual_keys v
     LEFT JOIN pools p ON p.id = v.pool_id
     ORDER BY v.created_at DESC
@@ -724,6 +744,39 @@ adminRouter.get('/virtual-keys', (c) => {
 
   return c.json({ virtual_keys: keys });
 });
+
+/**
+ * The pool a CapyKey is assigned to. pool_id wins; the legacy allowed_pools list is still
+ * accepted as input and resolves to its first existing pool. An unknown pool is an error.
+ */
+function resolvePoolAssignment(
+  poolId: string | null | undefined,
+  allowedPools: string[] | string | null | undefined
+): { poolId: string | null } | { error: string } {
+  const db = getDatabase();
+  const exists = (id: string) => Boolean(db.query('SELECT 1 FROM pools WHERE id = ?').get(id));
+  if (poolId) {
+    return exists(poolId) ? { poolId } : { error: `Pool '${poolId}' not found` };
+  }
+  if (poolId === undefined && allowedPools) {
+    const json = normalizeArrayParam(allowedPools);
+    let list: unknown = [];
+    try {
+      list = json ? JSON.parse(json) : [];
+    } catch {
+      list = [];
+    }
+    if (!Array.isArray(list) || list.length === 0) return { poolId: null };
+    if (list[0] === '*') {
+      // '*' first meant "any pool", which the gateway served from the oldest pool
+      const oldest = db.query('SELECT id FROM pools ORDER BY created_at ASC, id ASC LIMIT 1').get() as { id: string } | null;
+      return { poolId: oldest?.id || null };
+    }
+    const first = list.find((id) => typeof id === 'string' && exists(id));
+    return { poolId: (first as string | undefined) || null };
+  }
+  return { poolId: null };
+}
 
 // POST /api/admin/virtual-keys
 adminRouter.post('/virtual-keys', async (c) => {
@@ -737,6 +790,8 @@ adminRouter.post('/virtual-keys', async (c) => {
     name,
     pool_id,
     rate_limit_rpm,
+    rate_limit_tpm,
+    expires_at,
     budget_type = 'tokens',
     budget_cadence = 'daily',
     budget_limit,
@@ -744,19 +799,22 @@ adminRouter.post('/virtual-keys', async (c) => {
     allowed_pools,
     allowed_models,
     include_metadata = true,
+    save_responses = true,
   } = parsed.data;
 
   const resolvedLimit = (budget_limit !== undefined && budget_limit > 0)
     ? budget_limit
     : (budget_monthly_usd || 0);
 
-  const generated = generateVirtualKey();
   const db = getDatabase();
+  const assignment = resolvePoolAssignment(pool_id, allowed_pools);
+  if ('error' in assignment) return c.json({ error: assignment.error }, 400);
+
+  const generated = generateVirtualKey();
   const id = crypto.randomUUID();
   const now = Date.now();
   const initialResetAt = calculateNextResetAt(budget_cadence, now);
 
-  const poolsJson = normalizeArrayParam(allowed_pools);
   const modelsJson = normalizeArrayParam(allowed_models);
   const includeMetadataVal = include_metadata === false || (include_metadata as any) === 0 ? 0 : 1;
 
@@ -772,26 +830,30 @@ adminRouter.post('/virtual-keys', async (c) => {
     name,
     generated.keyHash,
     generated.keyPrefix,
-    pool_id || null,
+    assignment.poolId,
     rate_limit_rpm || 0,
     budget_type,
     budget_cadence,
     resolvedLimit,
     budget_type === 'usd' ? resolvedLimit : (budget_monthly_usd || 0),
     initialResetAt,
-    poolsJson,
+    null, // allowed_pools: legacy, replaced by pool_id
     modelsJson,
     includeMetadataVal,
     now,
     now
   );
+  db.query('UPDATE virtual_keys SET rate_limit_tpm = ?, expires_at = ?, save_responses = ? WHERE id = ?')
+    .run(rate_limit_tpm || 0, expires_at ?? null, save_responses ? 1 : 0, id);
 
   return c.json({
     success: true,
     virtual_key: {
+      rate_limit_tpm: rate_limit_tpm || 0,
+      expires_at: expires_at ?? null,
       id,
       name,
-      pool_id: pool_id || null,
+      pool_id: assignment.poolId,
       key_prefix: generated.keyPrefix,
       full_key: generated.fullKey, // Returned ONCE for user to copy
       rate_limit_rpm: rate_limit_rpm || 0,
@@ -824,7 +886,12 @@ adminRouter.patch('/virtual-keys/:id', async (c) => {
 
   const d = parsed.data;
   const name = d.name !== undefined ? d.name : existing.name;
-  const pool_id = d.pool_id !== undefined ? d.pool_id : existing.pool_id;
+  let pool_id = existing.pool_id || null;
+  if (d.pool_id !== undefined || d.allowed_pools !== undefined) {
+    const assignment = resolvePoolAssignment(d.pool_id, d.allowed_pools);
+    if ('error' in assignment) return c.json({ error: assignment.error }, 400);
+    pool_id = assignment.poolId;
+  }
   const rate_limit_rpm = d.rate_limit_rpm !== undefined ? d.rate_limit_rpm : existing.rate_limit_rpm;
   const budget_type = d.budget_type !== undefined ? d.budget_type : existing.budget_type;
   const budget_cadence = d.budget_cadence !== undefined ? d.budget_cadence : existing.budget_cadence;
@@ -834,7 +901,6 @@ adminRouter.patch('/virtual-keys/:id', async (c) => {
   const budget_monthly_usd = budget_type === 'usd' ? budget_limit : existing.budget_monthly_usd;
   const is_active = d.is_active !== undefined ? (d.is_active ? 1 : 0) : existing.is_active;
 
-  const allowed_pools = d.allowed_pools !== undefined ? normalizeArrayParam(d.allowed_pools) : existing.allowed_pools;
   const allowed_models = d.allowed_models !== undefined ? normalizeArrayParam(d.allowed_models) : existing.allowed_models;
   const include_metadata = d.include_metadata !== undefined ? (d.include_metadata ? 1 : 0) : existing.include_metadata;
 
@@ -843,9 +909,13 @@ adminRouter.patch('/virtual-keys/:id', async (c) => {
     UPDATE virtual_keys
     SET name = ?, pool_id = ?, rate_limit_rpm = ?, budget_type = ?, budget_cadence = ?,
         budget_limit = ?, budget_monthly_usd = ?, is_active = ?,
-        allowed_pools = ?, allowed_models = ?, include_metadata = ?, updated_at = ?
+        allowed_pools = NULL, allowed_models = ?, include_metadata = ?, updated_at = ?
     WHERE id = ?
-  `).run(name, pool_id || null, rate_limit_rpm, budget_type, budget_cadence, budget_limit, budget_monthly_usd, is_active, allowed_pools, allowed_models, include_metadata, now, id);
+  `).run(name, pool_id, rate_limit_rpm, budget_type, budget_cadence, budget_limit, budget_monthly_usd, is_active, allowed_models, include_metadata, now, id);
+  restartBudgetPeriod('virtual_keys', id, existing.budget_cadence, budget_cadence);
+  if (d.rate_limit_tpm !== undefined) db.query('UPDATE virtual_keys SET rate_limit_tpm = ? WHERE id = ?').run(d.rate_limit_tpm, id);
+  if (d.save_responses !== undefined) db.query('UPDATE virtual_keys SET save_responses = ? WHERE id = ?').run(d.save_responses ? 1 : 0, id);
+  if (d.expires_at !== undefined) db.query('UPDATE virtual_keys SET expires_at = ? WHERE id = ?').run(d.expires_at, id);
 
   return c.json({ success: true });
 });
@@ -881,8 +951,10 @@ adminRouter.delete('/virtual-keys/:id', (c) => {
 // GET /api/admin/logs
 adminRouter.get('/logs', (c) => {
   const db = getDatabase();
-  const limit = Math.min(parseInt(c.req.query('limit') || '50', 10), 200);
-  const offset = parseInt(c.req.query('offset') || '0', 10);
+  const limit = Math.min(Math.max(parseInt(c.req.query('limit') || '50', 10) || 50, 1), 200);
+  const offset = Math.max(parseInt(c.req.query('offset') || '0', 10) || 0, 0);
+  const keyFilter = c.req.query('virtual_key_id');
+  const statusFilter = c.req.query('status');
   const modelFilter = c.req.query('model');
   const providerFilter = c.req.query('provider');
 
@@ -890,15 +962,26 @@ adminRouter.get('/logs', (c) => {
   let params: any[] = [];
 
   if (modelFilter) {
-    whereClauses.push('model = ?');
+    whereClauses.push('r.model = ?');
     params.push(modelFilter);
   }
   if (providerFilter) {
-    whereClauses.push('provider = ?');
+    whereClauses.push('r.provider = ?');
     params.push(providerFilter);
   }
 
+  if (keyFilter) {
+    whereClauses.push('virtual_key_id = ?');
+    params.push(keyFilter);
+  }
+  if (statusFilter === 'success') whereClauses.push('status_code BETWEEN 200 AND 299');
+  else if (statusFilter === 'rate_limited') whereClauses.push('status_code = 429');
+  else if (statusFilter === 'client_error') whereClauses.push('status_code BETWEEN 400 AND 499 AND status_code != 429');
+  else if (statusFilter === 'server_error') whereClauses.push('status_code >= 500');
+
   const whereStr = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  // The filter lists come from the whole log, not from the page being shown
+  const models = (db.query('SELECT DISTINCT model FROM request_logs ORDER BY model').all() as { model: string }[]).map((r) => r.model);
 
   const logs = db.query(`
     SELECT r.*,
@@ -908,24 +991,35 @@ adminRouter.get('/logs', (c) => {
       v.name as virtual_key_name,
       k.name as upstream_key_name,
       p.name as pool_name,
-      k.is_free_tier as upstream_is_free_tier
+      k.is_free_tier as upstream_is_free_tier,
+      EXISTS (SELECT 1 FROM saved_responses s WHERE s.log_id = r.id) as has_response
     FROM request_logs r
     LEFT JOIN virtual_keys v ON v.id = r.virtual_key_id
     LEFT JOIN upstream_keys k ON k.id = r.upstream_key_id
     LEFT JOIN pools p ON p.id = r.pool_id
     ${whereStr}
-    ORDER BY r.created_at DESC
+    ORDER BY r.created_at DESC, r.id
     LIMIT ? OFFSET ?
   `).all(...params, limit, offset) as (RequestLog & { virtual_key_name?: string; upstream_key_name?: string; pool_name?: string; upstream_is_free_tier?: number })[];
 
-  const countRow = db.query(`SELECT COUNT(*) as total FROM request_logs ${whereStr}`).get(...params) as { total: number };
+  const countRow = db.query(`SELECT COUNT(*) as total FROM request_logs r ${whereStr}`).get(...params) as { total: number };
 
   return c.json({
     logs,
+    models,
     total: countRow.total,
     limit,
     offset,
   });
+});
+
+// GET /api/admin/logs/:id/response (the complete saved answer)
+adminRouter.get('/logs/:id/response', (c) => {
+  const row = getDatabase().query('SELECT content FROM saved_responses WHERE log_id = ?').get(c.req.param('id')) as { content: string } | null;
+  if (!row) return c.json({ error: 'No saved response for this request' }, 404);
+  const dec = decryptSecret(row.content);
+  if (!dec.success) return c.json({ error: 'The saved response cannot be read with the current CAPY_MASTER_KEY' }, 500);
+  return c.json({ content: dec.data ?? '' });
 });
 
 // ==========================================
@@ -948,16 +1042,16 @@ adminRouter.get('/stats', (c) => {
       COALESCE(AVG(ttft_ms), 0) as avg_ttft_ms,
       COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as error_count
     FROM request_logs
+    WHERE is_attempt = 0
   `).get() as any;
 
-  // Stats today (since 00:00 UTC)
-  const startOfTodayUtc = new Date(now);
-  startOfTodayUtc.setUTCHours(0, 0, 0, 0);
-  const todayMidnightMs = startOfTodayUtc.getTime();
+  // Stats "today": since the last daily reset boundary (configured reset hour, server time),
+  // so the KPI cards match the quota counters that reset at the same moment.
+  const todayMidnightMs = getBudgetDayStart(now);
 
   const todayAggregate = db.query(`
     SELECT
-      COUNT(*) as requests,
+      COALESCE(SUM(is_attempt = 0), 0) as requests,
       COALESCE(SUM(total_tokens), 0) as total_tokens,
       COALESCE(SUM(prompt_tokens), 0) as prompt_tokens,
       COALESCE(SUM(completion_tokens), 0) as completion_tokens,
@@ -969,29 +1063,40 @@ adminRouter.get('/stats', (c) => {
   // Upstream quotas (e.g. 2,500,000 daily token limits)
   const quotaStats = db.query(`
     SELECT
-      COALESCE(SUM(daily_token_limit), 0) as daily_token_limit,
-      COALESCE(SUM(current_daily_tokens), 0) as current_daily_tokens
+      COALESCE(SUM(CASE WHEN budget_type = 'tokens' THEN budget_limit ELSE 0 END), 0) as daily_token_limit,
+      COALESCE(SUM(CASE WHEN budget_type = 'tokens' THEN current_spend_tokens ELSE 0 END), 0) as current_daily_tokens
     FROM upstream_keys
     WHERE is_active = 1
   `).get() as any;
 
+  // Optional time range for the by_app / by_model breakdowns (default: all time)
+  const rangeParam = c.req.query('range');
+  const range = rangeParam === 'today' || rangeParam === '7d' ? rangeParam : 'all';
+  const rangeSinceMs = range === 'today' ? todayMidnightMs : range === '7d' ? now - 7 * 24 * 60 * 60 * 1000 : 0;
+  const rangeWhere = range === 'all' ? '' : 'WHERE r.created_at >= ?';
+  const rangeArgs: number[] = range === 'all' ? [] : [rangeSinceMs];
+
   // Usage broken down by App (CapyKey)
   const rawByApp = db.query(`
     SELECT
-      COALESCE(v.name, 'Admin / Chiamata Diretta') as app_name,
+      COALESCE(v.name, 'Deleted CapyKey') as app_name,
       COALESCE(r.virtual_key_id, 'direct') as app_id,
-      COUNT(r.id) as requests,
+      COALESCE(SUM(r.is_attempt = 0), 0) as requests,
       COALESCE(SUM(r.total_tokens), 0) as total_tokens,
       COALESCE(SUM(r.prompt_tokens), 0) as prompt_tokens,
       COALESCE(SUM(r.completion_tokens), 0) as completion_tokens,
       COALESCE(SUM(r.cost_usd), 0) as cost_usd
     FROM request_logs r
     LEFT JOIN virtual_keys v ON v.id = r.virtual_key_id
+    ${rangeWhere}
     GROUP BY r.virtual_key_id
     ORDER BY total_tokens DESC
-  `).all() as any[];
+  `).all(...rangeArgs) as any[];
 
-  const totalToks = aggregate.total_tokens > 0 ? aggregate.total_tokens : 1;
+  const rangeTotalToks = range === 'all'
+    ? aggregate.total_tokens
+    : rawByApp.reduce((acc, a) => acc + a.total_tokens, 0);
+  const totalToks = rangeTotalToks > 0 ? rangeTotalToks : 1;
   const byApp = rawByApp.map((a) => ({
     ...a,
     cost_usd: Number(a.cost_usd.toFixed(4)),
@@ -1011,9 +1116,10 @@ adminRouter.get('/stats', (c) => {
       COALESCE(AVG(r.latency_ms), 0) as avg_latency_ms,
       COALESCE(AVG(r.ttft_ms), 0) as avg_ttft_ms
     FROM request_logs r
+    ${rangeWhere}
     GROUP BY r.model, r.provider
     ORDER BY total_tokens DESC
-  `).all() as any[];
+  `).all(...rangeArgs) as any[];
 
   const byModel = rawByModel.map((m) => ({
     ...m,
@@ -1040,7 +1146,7 @@ adminRouter.get('/stats', (c) => {
   const rawHourly = db.query(`
     SELECT
       strftime('%Y-%m-%d %H:00', datetime(created_at / 1000, 'unixepoch')) as hour_str,
-      COUNT(id) as requests,
+      COALESCE(SUM(is_attempt = 0), 0) as requests,
       COALESCE(SUM(total_tokens), 0) as tokens,
       COALESCE(SUM(cost_usd), 0) as cost_usd
     FROM request_logs
@@ -1087,6 +1193,7 @@ adminRouter.get('/stats', (c) => {
       COALESCE(SUM(r.total_tokens), 0) as total_tokens,
       COALESCE(SUM(r.completion_tokens), 0) as completion_tokens
     FROM request_logs r
+    WHERE r.provider != 'none'
     GROUP BY r.provider
     ORDER BY total_requests DESC
   `).all() as any[];
@@ -1138,6 +1245,8 @@ adminRouter.get('/stats', (c) => {
       completion_tokens: todayAggregate.completion_tokens || 0,
       cost_usd: Number((todayAggregate.cost_usd || 0).toFixed(4)),
     },
+    daily_reset_hour: getDailyResetHour(),
+    today_started_at: todayMidnightMs,
     quota: {
       daily_token_limit: quotaStats.daily_token_limit || 0,
       current_daily_tokens: quotaStats.current_daily_tokens || 0,
@@ -1260,9 +1369,9 @@ adminRouter.get('/stats/model/:model', (c) => {
   // Breakdown by app (CapyKey) for this model
   const rawApps = db.query(`
     SELECT
-      COALESCE(v.name, 'Admin / Chiamata Diretta') as app_name,
+      COALESCE(v.name, 'Deleted CapyKey') as app_name,
       COALESCE(r.virtual_key_id, 'direct') as app_id,
-      COUNT(r.id) as requests,
+      COALESCE(SUM(r.is_attempt = 0), 0) as requests,
       COALESCE(SUM(r.total_tokens), 0) as total_tokens,
       COALESCE(SUM(r.cost_usd), 0) as cost_usd
     FROM request_logs r
@@ -1332,17 +1441,19 @@ adminRouter.get('/models-catalog', async (c) => {
 
   const catalogMap = new Map<string, {
     metadata: {
+      /** False when models.dev does not know the model: nothing below is then a fact about it. */
+      known: boolean;
       name: string;
       description?: string;
       family?: string;
       modalities: { input: string[]; output: string[] };
       limit: { context?: number; output?: number };
-      reasoning: boolean;
+      reasoning?: boolean;
       reasoning_options?: any[];
-      toolCall: boolean;
+      toolCall?: boolean;
       structuredOutput?: boolean;
-      attachment: boolean;
-      temperature: boolean;
+      attachment?: boolean;
+      temperature?: boolean;
       openWeights?: boolean;
       releaseDate?: string;
       lastUpdated?: string;
@@ -1389,17 +1500,18 @@ adminRouter.get('/models-catalog', async (c) => {
       if (!catalogMap.has(canonicalModel)) {
         catalogMap.set(canonicalModel, {
           metadata: {
+            known: Boolean(meta),
             name: meta?.name || canonicalModel,
             description: meta?.description,
             family: meta?.family,
             modalities: meta?.modalities || { input: ['text'], output: ['text'] },
-            limit: meta?.limit || { context: 128000, output: 4096 },
-            reasoning: meta?.reasoning || false,
+            limit: meta?.limit || {},
+            reasoning: meta?.reasoning,
             reasoning_options: meta?.reasoning_options,
-            toolCall: meta?.toolCall ?? true,
-            structuredOutput: meta?.structuredOutput ?? true,
-            attachment: meta?.attachment || false,
-            temperature: meta?.temperature ?? true,
+            toolCall: meta?.toolCall,
+            structuredOutput: meta?.structuredOutput,
+            attachment: meta?.attachment,
+            temperature: meta?.temperature,
             openWeights: meta?.openWeights,
             releaseDate: meta?.releaseDate,
             lastUpdated: meta?.lastUpdated,
@@ -1675,7 +1787,8 @@ adminRouter.get('/system/info', (c) => {
   const totalPricing = (db.query('SELECT COUNT(*) as count FROM model_pricing').get() as any)?.count || 0;
 
   return c.json({
-    version: '1.0.0',
+    version: APP_VERSION,
+    schema_version: getSchemaVersion(db),
     bun_version: Bun.version,
     uptime_seconds: Math.floor(process.uptime()),
     database_path: dbPath,
@@ -1688,6 +1801,15 @@ adminRouter.get('/system/info', (c) => {
     server_time: new Date().toISOString(),
     server_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
   });
+});
+
+// GET /api/admin/system/update (cached result of the GitHub release check, no network call)
+adminRouter.get('/system/update', (c) => c.json({ ...getUpdateStatus(), updated: getUpdateNotice(getDatabase()) }));
+
+// POST /api/admin/system/update/seen (the notice shown after an update was read)
+adminRouter.post('/system/update/seen', (c) => {
+  dismissUpdateNotice(getDatabase());
+  return c.json({ success: true });
 });
 
 // GET /api/admin/system/settings
@@ -1754,6 +1876,33 @@ adminRouter.get('/system/backup', async (c) => {
         'Content-Disposition': `attachment; filename="capyllm-backup-${dateStr}.db"`,
       },
     });
+  }
+});
+
+// POST /api/admin/system/restore (body: the .db file downloaded from /system/backup)
+adminRouter.post('/system/restore', async (c) => {
+  const path = getDatabasePath();
+  if (!path || path === ':memory:') return c.json({ error: 'This installation keeps its database in memory.' }, 400);
+  if (!c.req.raw.body) return c.json({ error: 'No file received' }, 400);
+  // Written next to the database: the final rename must not cross file systems
+  const uploaded = `${path}.upload-${crypto.randomUUID()}`;
+  try {
+    const writer = Bun.file(uploaded).writer();
+    for await (const chunk of c.req.raw.body as any) writer.write(chunk);
+    await writer.end();
+    const { admin, previousBackup } = restoreDatabase(uploaded, c.get('user').userId);
+    clearPricingCache();
+    clearTelegramCache();
+    clearRoundRobinCounters();
+    clearFailureBreaker();
+    clearModelCooldowns();
+    await setSessionCookie(c, { userId: admin.id, email: admin.email, role: 'admin', createdAt: Date.now() });
+    return c.json({ success: true, previous_backup: previousBackup });
+  } catch (err) {
+    if (err instanceof RestoreError) return c.json({ error: err.message }, 400);
+    throw err;
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) rmSync(uploaded + suffix, { force: true });
   }
 });
 

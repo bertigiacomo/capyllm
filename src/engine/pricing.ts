@@ -1,16 +1,27 @@
 import { getDatabase, type ModelPricing } from '../db';
 import { matchModelPattern } from './pool';
+import { providerId } from './providers';
+import { lookupCatalogPrice } from '../services/models_dev';
 import crypto from 'node:crypto';
 
 export interface ModelPrice {
   promptPer1M: number;
   completionPer1M: number;
+  /** Price of cached input tokens (models.dev cache_read); full prompt price when absent. */
+  cachedPromptPer1M?: number;
+}
+
+export interface UsageDetails {
+  /** Prompt tokens served from the provider cache (subset of promptTokens). */
+  cachedTokens?: number;
 }
 
 export interface PricingContext {
   provider?: string;
   upstreamKeyId?: string | null;
   capyKeyId?: string | null;
+  /** Model asked to the provider, when the answer names another one (usually the same with a date). */
+  calledModel?: string;
 }
 
 // In-memory cache for ultra-fast lookup (invalidated on updates)
@@ -40,7 +51,8 @@ function loadPricingRules(): ModelPricing[] {
  * 5. Generic Model
  * 6. Provider Wildcard (*)
  * 7. Global Wildcard (*)
- * 8. Fallback (0.00)
+ * 8. models.dev catalog list price (in-memory)
+ * 9. Fallback (0.00)
  */
 export function resolveModelPrice(
   model: string,
@@ -66,62 +78,55 @@ export function resolveModelPrice(
   }
 
   const rules = loadPricingRules();
-  const normalizedModel = (model || '').toLowerCase().trim();
-  const normalizedProvider = (context?.provider || '').toLowerCase().trim();
+  // OpenAI answers "gpt-x-2026-03-17" to a request for "gpt-x": both names, and the one without date, are
+  // the same model for a price. Without this an unlisted date costs $0 and no USD cap ever triggers.
+  const undated = (name: string) => name.replace(/-(\d{4}-\d{2}-\d{2}|\d{8})$/, '');
+  // ":nitro" or ":online" on OpenRouter change the route, not the model, and are paid. ":free" is not.
+  const plain = (name: string) => (context?.provider?.toLowerCase() === 'openrouter' ? name.replace(/:(?!free$)[a-z]+$/, '') : name);
+  const asked = [model, context?.calledModel].filter(Boolean) as string[];
+  const names = [...new Set([...asked, undated(model || ''), ...asked.map(plain), undated(plain(model || ''))].filter(Boolean))];
+  const lowered = names.map((n) => n.toLowerCase().trim());
+  const normalizedProvider = providerId(context?.provider || '');
   const keyId = context?.upstreamKeyId || null;
   const capyKeyId = context?.capyKeyId || null;
 
+  const catalog = names.map((n) => lookupCatalogPrice(context?.provider, n)).find(Boolean);
+  // A model missing from the catalog is probably newer: "openai/*" is what the owner expects OpenAI to charge.
+  // At $0 no cap would ever trigger.
+  const covers = (ruleModel: string) =>
+    ruleModel === '*' || lowered.some((n) => ruleModel === n || matchModelPattern(ruleModel, n))
+    || (!catalog && ruleModel.endsWith('/*') && providerId(ruleModel.slice(0, -2)) === normalizedProvider);
+
+  // The most specific manual rule: exact model, then who it is for, then a pattern before the bare "*"
   let bestRule: ModelPricing | null = null;
   let highestScore = -1;
-
   for (const r of rules) {
     const ruleModel = r.model.toLowerCase().trim();
-    const ruleProvider = (r.provider || '').toLowerCase().trim();
-
-    const modelMatches = ruleModel === '*' || ruleModel === normalizedModel || matchModelPattern(ruleModel, normalizedModel);
-    if (!modelMatches) continue;
-
-    // Provider check if specified
-    if (ruleProvider && ruleProvider !== '*' && normalizedProvider && ruleProvider !== normalizedProvider) {
-      continue;
-    }
-
-    let score = 0;
-    const isExactModel = ruleModel === normalizedModel;
-
-    // Specificity scoring
-    if (r.upstream_key_id && r.upstream_key_id === keyId && r.capy_key_id && r.capy_key_id === capyKeyId && isExactModel) {
-      score = 70;
-    } else if (r.upstream_key_id && r.upstream_key_id === keyId && isExactModel) {
-      score = 60;
-    } else if (r.capy_key_id && r.capy_key_id === capyKeyId && isExactModel) {
-      score = 50;
-    } else if (ruleProvider && ruleProvider === normalizedProvider && isExactModel) {
-      score = 40;
-    } else if (isExactModel && (!ruleProvider || ruleProvider === '*') && !r.upstream_key_id && !r.capy_key_id) {
-      score = 30; // Generic exact model match
-    } else if (ruleProvider && ruleProvider === normalizedProvider && ruleModel === '*') {
-      score = 20; // Provider default wildcard
-    } else if (matchModelPattern(ruleModel, normalizedModel) && ruleModel !== '*') {
-      score = 15; // Wildcard pattern match (e.g. gpt-4*)
-    } else if (ruleModel === '*' && (!ruleProvider || ruleProvider === '*') && !r.upstream_key_id && !r.capy_key_id) {
-      score = 10; // Global fallback
-    }
-
+    const ruleProvider = providerId(r.provider || '');
+    const forOneProvider = ruleProvider !== '' && ruleProvider !== '*';
+    if (!covers(ruleModel)) continue;
+    if (forOneProvider && normalizedProvider && ruleProvider !== normalizedProvider) continue;
+    // A rule written for one provider key or one CapyKey says nothing about the others
+    if (r.upstream_key_id && r.upstream_key_id !== keyId) continue;
+    if (r.capy_key_id && r.capy_key_id !== capyKeyId) continue;
+    const scope = r.upstream_key_id && r.capy_key_id ? 4 : r.upstream_key_id ? 3 : r.capy_key_id ? 2 : forOneProvider ? 1 : 0;
+    const score = (lowered.includes(ruleModel) ? 100 : 0) + scope * 10 + (ruleModel === '*' ? 0 : 1);
     if (score > highestScore) {
       highestScore = score;
       bestRule = r;
     }
   }
+  if (bestRule) return { promptPer1M: bestRule.prompt_price_per_1m, completionPer1M: bestRule.completion_price_per_1m };
 
-  if (bestRule) {
+  if (catalog) {
     return {
-      promptPer1M: bestRule.prompt_price_per_1m,
-      completionPer1M: bestRule.completion_price_per_1m,
+      promptPer1M: catalog.inputPer1M,
+      completionPer1M: catalog.outputPer1M,
+      cachedPromptPer1M: catalog.cacheReadPer1M,
     };
   }
 
-  // If no user-defined price rule found, default to $0.00
+  // Unknown model: $0.00
   return { promptPer1M: 0, completionPer1M: 0 };
 }
 
@@ -132,12 +137,17 @@ export function calculateCost(
   model: string,
   promptTokens: number,
   completionTokens: number,
-  context?: PricingContext
+  context?: PricingContext,
+  details?: UsageDetails
 ): number {
   const price = resolveModelPrice(model, context);
-  const promptCost = (promptTokens / 1_000_000) * price.promptPer1M;
+  const cached = Math.min(Math.max(details?.cachedTokens || 0, 0), Math.max(promptTokens, 0));
+  const uncached = Math.max(promptTokens - cached, 0);
+  const cachedRate = price.cachedPromptPer1M ?? price.promptPer1M;
+  const promptCost = (uncached / 1_000_000) * price.promptPer1M + (cached / 1_000_000) * cachedRate;
   const completionCost = (completionTokens / 1_000_000) * price.completionPer1M;
-  return Number((promptCost + completionCost).toFixed(6));
+  // Enough digits for the smallest calls: a 20 token embedding costs less than a millionth of a dollar
+  return Number((promptCost + completionCost).toFixed(10));
 }
 
 /**

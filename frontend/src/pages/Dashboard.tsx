@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   getAdminStats,
+  type StatsRange,
   getUpstreamKeys,
   createUpstreamKey,
   updateUpstreamKey,
@@ -23,6 +24,7 @@ import {
   deleteCapyKey,
   resetCapyKeySpend,
   getLogs,
+  getSavedResponse,
   getPricingRules,
   createPricingRule,
   updatePricingRule,
@@ -36,7 +38,11 @@ import {
   type TelegramConfig,
   getSystemInfo,
   clearLogs,
+  restoreBackup,
+  dismissUpdateNotice,
   type SystemInfo,
+  getUpdateStatus,
+  type UpdateStatus,
   getSystemSettings,
   updateSystemSettings,
   type SystemSettings,
@@ -66,6 +72,7 @@ import {
   LogOut,
   Check,
   Copy,
+  MoreHorizontal,
   RefreshCw,
   Trash2,
   Pencil,
@@ -92,6 +99,7 @@ import {
   ArrowDown,
   Search,
   Menu,
+  ScrollText,
 } from 'lucide-react';
 
 interface DashboardProps {
@@ -99,11 +107,76 @@ interface DashboardProps {
   onLogout: () => void;
 }
 
+const TABS = ['analytics', 'capykeys', 'pools', 'providers', 'pricing', 'logs'] as const;
+type Tab = (typeof TABS)[number];
+const tabFromHash = (): Tab => {
+  const h = window.location.hash.slice(1);
+  return (TABS as readonly string[]).includes(h) ? (h as Tab) : 'analytics';
+};
+/** Keyboard behaviour shared by every dialog: focus enters it, Tab stays inside, focus goes back on close. */
+function useDialogFocus(open: string) {
+  useEffect(() => {
+    if (!open) return;
+    const panels = document.querySelectorAll<HTMLElement>('.fixed.inset-0.bg-scrim > div');
+    const panel = panels[panels.length - 1];
+    if (!panel) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const title = panel.querySelector('h2, h3');
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+    if (title) panel.setAttribute('aria-label', title.textContent || '');
+    panel.tabIndex = -1;
+    panel.style.outline = 'none';
+    if (!panel.contains(document.activeElement)) panel.focus();
+    const onTab = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return;
+      const items = [...panel.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, summary')]
+        .filter((el) => !el.hasAttribute('disabled') && el.offsetParent !== null);
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (!first || !last) return;
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === panel)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onTab);
+    return () => {
+      document.removeEventListener('keydown', onTab);
+      if (previous?.isConnected) previous.focus();
+    };
+  }, [open]);
+}
+
+const LOG_PAGE_SIZE = 50;
+
+/** The server of an address, empty while it is being typed. */
+const originOf = (url: string) => {
+  try {
+    return new URL(url.trim()).origin;
+  } catch {
+    return '';
+  }
+};
+
 export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
   const { t, lang, setLang } = useI18n();
   const [dark, setDark] = useState(isDarkMode());
   const [currentView, setCurrentView] = useState<'dashboard' | 'docs'>('dashboard');
-  const [activeTab, setActiveTab] = useState<'analytics' | 'capykeys' | 'pools' | 'providers' | 'pricing' | 'logs'>('analytics');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<Tab>(tabFromHash);
+  // The tab lives in the URL: reload, links and the browser's Back button keep the right page
+  useEffect(() => {
+    const onHash = () => setActiveTab(tabFromHash());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+  useEffect(() => {
+    if (tabFromHash() !== activeTab) window.location.hash = activeTab;
+  }, [activeTab]);
 
   // Stats
   const [stats, setStats] = useState<DashboardStats | null>(null);
@@ -151,12 +224,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     api_key: '',
     pool_id: '',
     is_free_tier: false,
+    data_training: 'unknown' as 'yes' | 'no' | 'unknown',
     daily_token_limit: 0,
     budget_type: 'tokens' as 'tokens' | 'usd',
     budget_cadence: 'daily' as 'daily' | 'weekly' | 'monthly' | 'one-shot',
     budget_limit: 0,
     api_schema: 'chat_completions' as 'chat_completions' | 'responses' | 'decision' | 'custom',
-    supported_schemas: ['chat_completions', 'responses', 'embeddings', 'decision'] as string[],
+    supported_schemas: [] as string[],
     custom_schema_config: '',
   });
   const [keyActionNotice, setKeyActionNotice] = useState<{ id: string; msg: string; ok: boolean } | null>(null);
@@ -185,6 +259,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
   const [routeModalError, setRouteModalError] = useState<string | null>(null);
   const [newRouteKeyId, setNewRouteKeyId] = useState('');
   const [newRoutePattern, setNewRoutePattern] = useState('*');
+  const [newRouteTargetModel, setNewRouteTargetModel] = useState('');
   const [newRouteTokenLimit, setNewRouteTokenLimit] = useState(0);
   const [newRouteReasoningEffort, setNewRouteReasoningEffort] = useState<string>('inherit');
 
@@ -205,6 +280,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     allowed_pools: '',
     allowed_models: '',
     include_metadata: true,
+    save_responses: true,
   });
   const [selectedPoolPills, setSelectedPoolPills] = useState<string[]>(['*']);
   const [selectedModelPills, setSelectedModelPills] = useState<string[]>(['*']);
@@ -290,14 +366,39 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
 
   // System & Info
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [showAboutModal, setShowAboutModal] = useState(false);
   const [showMenuDropdown, setShowMenuDropdown] = useState(false);
   const [clearingLogs, setClearingLogs] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const handleRestore = async (file: File) => {
+    if (!confirm(t('settings.restore_confirm', { name: file.name }))) return;
+    setRestoring(true);
+    setRestoreError(null);
+    try {
+      await restoreBackup(file);
+      window.location.reload();
+    } catch (err: any) {
+      setRestoreError(err.message);
+      setRestoring(false);
+    }
+  };
 
   // Logs
   const [logs, setLogs] = useState<any[]>([]);
   const [selectedLogForDetail, setSelectedLogForDetail] = useState<any | null>(null);
   const [copiedLogJson, setCopiedLogJson] = useState(false);
+  const [savedResponse, setSavedResponse] = useState<{ text?: string; error?: string } | null>(null);
+  useEffect(() => {
+    setSavedResponse(null);
+    if (!selectedLogForDetail?.has_response) return;
+    let current = true;
+    getSavedResponse(selectedLogForDetail.id)
+      .then((text) => { if (current) setSavedResponse({ text }); })
+      .catch((err: any) => { if (current) setSavedResponse({ error: err.message }); });
+    return () => { current = false; };
+  }, [selectedLogForDetail]);
   const [hidePoolRoutingBanner, setHidePoolRoutingBanner] = useState<boolean>(() => {
     try {
       return localStorage.getItem('capy_pool_routing_dismissed') === '1';
@@ -305,8 +406,39 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
       return false;
     }
   });
-  const [autoRefreshLogs, setAutoRefreshLogs] = useState(false);
-  const [logFilter, setLogFilter] = useState({ model: '', provider: '' });
+  const [autoRefreshLogs, setAutoRefreshLogs] = useState(true);
+  // Filters and pages are applied by the server, on the whole log
+  const [logFilter, setLogFilterState] = useState({ app: '', model: '', status: '' });
+  const [logPage, setLogPage] = useState(0);
+  const [logTotal, setLogTotal] = useState(0);
+  const [logModels, setLogModels] = useState<string[]>([]);
+  const setLogFilter = (f: typeof logFilter) => { setLogPage(0); setLogFilterState(f); };
+  const logQuery = useRef(0);
+  const loadLogs = useCallback(async () => {
+    const query = ++logQuery.current;
+    const l = await getLogs(LOG_PAGE_SIZE, logPage * LOG_PAGE_SIZE, logFilter);
+    if (query !== logQuery.current) return; // a newer filter or page is already on its way
+    setLogs(l.logs || []);
+    setLogTotal(l.total || 0);
+    setLogModels(l.models || []);
+  }, [logFilter, logPage]);
+
+  // Statistics range for the by_app / by_model breakdowns
+  const [statsRange, setStatsRange] = useState<StatsRange>('all');
+  const statsRangeRef = useRef<StatsRange>('all');
+  statsRangeRef.current = statsRange;
+
+  // Quick start card (null = automatic: open when there is no traffic yet)
+  const [quickStartOpen, setQuickStartOpen] = useState<boolean | null>(null);
+  const [copiedSnippet, setCopiedSnippet] = useState<string | null>(null);
+
+  // CapyKeys: overflow menu and prefix copy feedback
+  const [keyMenu, setKeyMenu] = useState<{ id: string; top: number; right: number } | null>(null);
+  const [copiedPrefixId, setCopiedPrefixId] = useState<string | null>(null);
+
+  // Models catalog pagination
+  const CATALOG_PAGE_SIZE = 25;
+  const [catalogVisible, setCatalogVisible] = useState(CATALOG_PAGE_SIZE);
 
   // Notifications
   const [toastNotice, setToastNotice] = useState<{ msg: string; ok: boolean } | null>(null);
@@ -319,12 +451,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
 
   const loadData = useCallback(async () => {
     try {
-      const [s, k, p, vk, l, presetsRes, discModelsRes, prRes, tgRes, catRes] = await Promise.all([
-        getAdminStats(),
+      const [s, k, p, vk, presetsRes, discModelsRes, prRes, tgRes, catRes] = await Promise.all([
+        getAdminStats(statsRangeRef.current),
         getUpstreamKeys(),
         getPools(),
         getCapyKeys(),
-        getLogs(50, 0, logFilter.model || undefined, logFilter.provider || undefined),
         getProviderPresets().catch(() => ({ presets: [] })),
         getDiscoveredModels().catch(() => ({ models: [] })),
         getPricingRules().catch(() => ({ rules: [] })),
@@ -335,7 +466,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
       setKeys(k.keys || []);
       setPools(p.pools || []);
       setCapyKeys(vk.virtual_keys || []);
-      setLogs(l.logs || []);
       setCatalog(catRes?.catalog || []);
       if (presetsRes?.presets) setProviderPresets(presetsRes.presets);
       if (presetsRes?.all_providers) setAllProviders(presetsRes.all_providers);
@@ -354,25 +484,74 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
         }));
       }
     } catch (err: any) {
-      setErrorNotice(err.message || 'Errore nel caricamento dei dati');
+      setErrorNotice(err.message || t('toast.load_error'));
     }
-  }, [logFilter]);
+  }, []);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
+  useEffect(() => {
+    loadLogs().catch((err: any) => setErrorNotice(err.message || t('toast.load_error')));
+  }, [loadLogs]);
+
+  // Cooldowns change on their own: keep the pages that show them current
+  useEffect(() => {
+    if (activeTab !== 'pools' && activeTab !== 'providers') return;
+    const interval = setInterval(() => {
+      getPools().then((p) => setPools(p.pools || [])).catch(() => {});
+      getUpstreamKeys().then((k) => setKeys(k.keys || [])).catch(() => {});
+    }, 5000);
+    return () => clearInterval(interval);
+  }, [activeTab]);
+
+  // Cached result of the server-side release check (the server asks GitHub at most once a day)
+  useEffect(() => {
+    getUpdateStatus().then(setUpdateStatus).catch(() => {});
+  }, []);
+
   // Polling for logs if auto-refresh enabled
   useEffect(() => {
     if (!autoRefreshLogs) return;
     const interval = setInterval(() => {
-      getLogs(50, 0, logFilter.model || undefined, logFilter.provider || undefined)
-        .then((l) => setLogs(l.logs || []))
-        .catch(() => {});
-      getAdminStats().then(setStats).catch(() => {});
+      loadLogs().catch(() => {});
+      getAdminStats(statsRangeRef.current).then(setStats).catch(() => {});
     }, 3000);
     return () => clearInterval(interval);
-  }, [autoRefreshLogs, logFilter]);
+  }, [autoRefreshLogs, loadLogs]);
+
+  // Reload stats when the breakdown range changes
+  const firstRangeRender = useRef(true);
+  useEffect(() => {
+    if (firstRangeRender.current) {
+      firstRangeRender.current = false;
+      return;
+    }
+    getAdminStats(statsRange).then(setStats).catch(() => {});
+  }, [statsRange]);
+
+  // Close the CapyKeys overflow menu on outside click, Escape, scroll or resize
+  useEffect(() => {
+    if (!keyMenu) return;
+    const close = () => setKeyMenu(null);
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
+    window.addEventListener('click', close);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [keyMenu]);
+
+  // Reset catalog pagination when the search changes
+  useEffect(() => {
+    setCatalogVisible(CATALOG_PAGE_SIZE);
+  }, [catalogSearch]);
 
   // Load detailed provider stats when selected
   useEffect(() => {
@@ -391,12 +570,14 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (selectedModelForDetails) setSelectedModelForDetails(null);
+        if (selectedLogForDetail) setSelectedLogForDetail(null);
+        else if (selectedModelForDetails) setSelectedModelForDetails(null);
         else if (selectedModelForStats) setSelectedModelForStats(null);
         else if (showAddPricingModal) setShowAddPricingModal(false);
         else if (targetPoolForRoute) setTargetPoolForRoute(null);
         else if (showAddPoolModal) setShowAddPoolModal(false);
-        else if (createdCapyKeySecret) setCreatedCapyKeySecret(null);
+        // The new key is shown only once: it closes with its own button, never by accident
+        else if (createdCapyKeySecret) return;
         else if (showAddCapyKeyModal) setShowAddCapyKeyModal(false);
         else if (showAddKeyModal) setShowAddKeyModal(false);
         else if (showSettingsModal) setShowSettingsModal(false);
@@ -406,6 +587,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    selectedLogForDetail,
+    selectedModelForDetails,
     selectedModelForStats,
     showAddPricingModal,
     targetPoolForRoute,
@@ -417,9 +600,29 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     showAboutModal,
   ]);
 
+  // Which dialog is on top; also closes page-bound dialogs when the tab changes
+  const openDialog = [
+    selectedLogForDetail && 'log', selectedModelForDetails && 'model', selectedModelForStats && 'model-stats',
+    showAddPricingModal && 'pricing', targetPoolForRoute && 'route', showAddPoolModal && 'pool', createdCapyKeySecret && 'secret',
+    showAddCapyKeyModal && 'capykey', showAddKeyModal && 'provider', showSettingsModal && 'settings', showAboutModal && 'about',
+  ].filter(Boolean).join(' ');
+  useDialogFocus(openDialog);
+  useEffect(() => {
+    setSelectedLogForDetail(null);
+    setSelectedModelForDetails(null);
+    setSelectedModelForStats(null);
+  }, [activeTab]);
+
   const handleToggleTheme = () => {
     const isNowDark = toggleDarkMode();
     setDark(isNowDark);
+  };
+
+  const handleOpenAbout = () => {
+    setMobileNavOpen(false);
+    setShowAboutModal(true);
+    getSystemInfo().then(setSystemInfo).catch(() => {});
+    getUpdateStatus().then(setUpdateStatus).catch(() => {});
   };
 
   const handleLogoutClick = async () => {
@@ -440,60 +643,26 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
 
   const handleProviderSelect = (providerId: string) => {
     const preset = providerPresets.find((p) => p.id === providerId) || allProviders.find((p) => p.id === providerId);
-    let url = preset?.baseUrl || preset?.base_url || 'https://api.openai.com/v1';
-    let suggestedName = preset ? preset.name : '';
-
-    if (!preset) {
-      if (providerId === 'openai') url = 'https://api.openai.com/v1';
-      else if (providerId === 'gemini') url = 'https://generativelanguage.googleapis.com/v1beta/openai/';
-      else if (providerId === 'groq') url = 'https://api.groq.com/openai/v1';
-      else if (providerId === 'mistral') url = 'https://api.mistral.ai/v1';
-      else if (providerId === 'deepseek') url = 'https://api.deepseek.com';
-      else if (providerId === 'openrouter') url = 'https://openrouter.ai/api/v1';
-      else if (providerId === 'together') url = 'https://api.together.xyz/v1';
-      else if (providerId === 'ollama') url = 'http://localhost:11434/v1';
-      else if (providerId === 'jev') url = 'https://api.typesafe.ai/v1';
-      else if (providerId === 'custom') url = 'http://localhost:8000/v1';
-    }
+    // Never guess an address: the key would be sent to the wrong company
+    const url = preset?.baseUrl || preset?.base_url || '';
+    const suggestedName = preset ? preset.name : '';
 
     setNewKey({
       ...newKey,
       provider: providerId,
       base_url: url,
-      name: newKey.name || suggestedName,
-      supported_schemas: providerId === 'openrouter' || providerId === 'openai'
-        ? ['chat_completions', 'responses', 'embeddings', 'decision']
-        : providerId === 'jev'
-        ? ['decision']
-        : newKey.supported_schemas,
+      // A name suggested for the previous choice is replaced, one typed by the user is kept
+      name: !newKey.name || [...allProviders, ...providerPresets].some((p: any) => p.name === newKey.name) ? suggestedName : newKey.name,
     });
   };
 
   const toggleKeySchema = (schemaType: string) => {
-    if (schemaType === '*') {
-      if (newKey.supported_schemas.includes('*')) {
-        setNewKey({ ...newKey, supported_schemas: ['chat_completions'] });
-      } else {
-        setNewKey({ ...newKey, supported_schemas: ['*'] });
-      }
-      return;
-    }
-    const current = newKey.supported_schemas.filter((s) => s !== '*');
-    if (current.includes(schemaType)) {
-      const next = current.filter((s) => s !== schemaType);
-      setNewKey({
-        ...newKey,
-        supported_schemas: next.length > 0 ? next : ['chat_completions'],
-        api_schema: (next[0] || 'chat_completions') as any,
-      });
-    } else {
-      const next = [...current, schemaType];
-      setNewKey({
-        ...newKey,
-        supported_schemas: next,
-        api_schema: (next[0] || 'chat_completions') as any,
-      });
-    }
+    const has = newKey.supported_schemas.includes(schemaType);
+    const chosen = newKey.supported_schemas.filter((s) => s !== schemaType && s !== '*');
+    const next = has ? chosen : schemaType === '*' ? ['*'] : [...chosen, schemaType];
+    // A new key without a choice is left to the check made on saving; a saved one always keeps at least one kind
+    const schemas = next.length > 0 || !editingKeyId ? next : ['chat_completions'];
+    setNewKey({ ...newKey, supported_schemas: schemas, api_schema: (schemas[0] && schemas[0] !== '*' ? schemas[0] : 'chat_completions') as any });
   };
 
   const handleOpenAddKey = () => {
@@ -509,12 +678,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
       api_key: '',
       pool_id: '',
       is_free_tier: false,
+      data_training: 'unknown' as 'yes' | 'no' | 'unknown',
       daily_token_limit: 0,
       budget_type: 'tokens',
       budget_cadence: 'daily',
       budget_limit: 0,
       api_schema: 'chat_completions',
-      supported_schemas: ['chat_completions', 'responses', 'embeddings', 'decision'],
+      supported_schemas: [],
       custom_schema_config: '',
     });
     setShowAddKeyModal(true);
@@ -526,15 +696,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     setShowAdvancedKeyOptions(true);
     setProviderSearchTerm(k.provider || '');
     setIsProviderDropdownOpen(false);
-    let parsedSchemas = ['chat_completions'];
-    if (k.supported_schemas) {
-      try {
-        const s = JSON.parse(k.supported_schemas);
-        if (Array.isArray(s) && s.length > 0) parsedSchemas = s;
-      } catch {}
-    } else if (k.api_schema) {
-      parsedSchemas = [k.api_schema];
-    }
+    const parsedSchemas: string[] = Array.isArray(k.supported_schemas) && k.supported_schemas.length > 0
+      ? k.supported_schemas
+      : [k.api_schema || 'chat_completions'];
     setNewKey({
       provider: k.provider || 'openai',
       name: k.name || '',
@@ -542,6 +706,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
       api_key: '',
       pool_id: k.pool_id || '',
       is_free_tier: Boolean(k.is_free_tier),
+      data_training: (k as any).data_training || 'unknown',
       daily_token_limit: k.daily_token_limit || 0,
       budget_type: k.budget_type || 'tokens',
       budget_cadence: k.budget_cadence || 'daily',
@@ -565,22 +730,33 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
 
   const handleCreateUpstreamKey = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!newKey.provider) {
+      setKeyModalError(t('modal.provider.pick_one'));
+      return;
+    }
+    const saved = keys.find((k) => k.id === editingKeyId);
+    if (saved && !newKey.api_key.trim() && originOf(saved.base_url) !== originOf(newKey.base_url)) {
+      setKeyModalError(t('modal.provider.key_again'));
+      return;
+    }
     setKeyModalError(null);
     setKeyModalSubmitting(true);
     try {
       if (editingKeyId) {
+        // Sent only when touched: otherwise the server asks the provider again if the key changed
+        const kindsChanged = String(saved?.supported_schemas) !== String(newKey.supported_schemas);
         const payload: any = {
           provider: newKey.provider,
           name: newKey.name.trim(),
           base_url: newKey.base_url.trim(),
           is_free_tier: newKey.is_free_tier,
+          data_training: newKey.data_training,
           budget_type: newKey.budget_type,
           budget_cadence: newKey.budget_cadence,
           budget_limit: Number(newKey.budget_limit) || 0,
           daily_token_limit: newKey.budget_type === 'tokens' ? Math.floor(Number(newKey.budget_limit) || 0) : 0,
-          api_schema: newKey.api_schema,
-          supported_schemas: newKey.supported_schemas,
-          custom_schema_config: newKey.custom_schema_config.trim() || undefined,
+          ...(kindsChanged ? { api_schema: newKey.api_schema, supported_schemas: newKey.supported_schemas } : {}),
+          custom_schema_config: newKey.custom_schema_config.trim() || null,
         };
         if (newKey.api_key.trim()) {
           payload.api_key = newKey.api_key.trim();
@@ -598,12 +774,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
           api_key: newKey.api_key,
           pool_id: newKey.pool_id || undefined,
           is_free_tier: newKey.is_free_tier,
+          data_training: newKey.data_training,
           budget_type: newKey.budget_type,
           budget_cadence: newKey.budget_cadence,
           budget_limit: Number(newKey.budget_limit) || 0,
           daily_token_limit: newKey.budget_type === 'tokens' ? Math.floor(Number(newKey.budget_limit) || 0) : 0,
-          api_schema: newKey.api_schema,
-          supported_schemas: newKey.supported_schemas,
+          api_schema: newKey.supported_schemas.length > 0 ? newKey.api_schema : undefined,
+          supported_schemas: newKey.supported_schemas.length > 0 ? newKey.supported_schemas : undefined,
           custom_schema_config: newKey.custom_schema_config.trim() || undefined,
         });
         setShowAddKeyModal(false);
@@ -615,12 +792,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
           api_key: '',
           pool_id: '',
           is_free_tier: false,
+          data_training: 'unknown' as 'yes' | 'no' | 'unknown',
           daily_token_limit: 0,
           budget_type: 'tokens',
           budget_cadence: 'daily',
           budget_limit: 0,
           api_schema: 'chat_completions',
-          supported_schemas: ['chat_completions', 'responses', 'embeddings', 'decision'],
+          supported_schemas: [],
           custom_schema_config: '',
         });
         await loadData();
@@ -727,7 +905,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
       budget_type: pool.budget_type || 'tokens',
       budget_cadence: pool.budget_cadence || 'daily',
       budget_limit: pool.budget_limit || 0,
-      allow_cross_model_fallback: pool.allow_cross_model_fallback || 0,
+      allow_cross_model_fallback: pool.allow_cross_model_fallback ? 1 : 0,
       reasoning_policy: pool.reasoning_policy || 'inherit',
     });
     setShowAddPoolModal(true);
@@ -740,7 +918,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
       if (editingPoolId) {
         await updatePool(editingPoolId, {
           name: newPool.name.trim(),
-          description: newPool.description.trim() || undefined,
+          description: newPool.description.trim() || null,
           budget_type: newPool.budget_type,
           budget_cadence: newPool.budget_cadence,
           budget_limit: Number(newPool.budget_limit) || 0,
@@ -780,7 +958,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
   };
 
   const handleToggleResilience = async (pool: any) => {
-    const nextVal = pool.allow_cross_model_fallback === 1 ? 0 : 1;
+    const nextVal = pool.allow_cross_model_fallback ? 0 : 1;
     try {
       await updatePool(pool.id, { allow_cross_model_fallback: nextVal });
       setPools((prev) =>
@@ -809,6 +987,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     setRouteModalError(null);
     setNewRouteKeyId(keys[0]?.id || '');
     setNewRoutePattern('*');
+    setNewRouteTargetModel('');
     setNewRouteTokenLimit(0);
     setNewRouteReasoningEffort('inherit');
   };
@@ -819,6 +998,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     setRouteModalError(null);
     setNewRouteKeyId(route.upstream_key_id);
     setNewRoutePattern(route.model_pattern || '*');
+    setNewRouteTargetModel(route.target_model || '');
     setNewRouteTokenLimit(route.token_limit || 0);
     setNewRouteReasoningEffort(route.reasoning_effort || 'inherit');
   };
@@ -841,8 +1021,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
             return {
               id: r.route_id || r.id,
               upstream_key_id: newRouteKeyId,
-              priority: idx,
+              priority: r.priority ?? idx,
               model_pattern: newRoutePattern.trim() || '*',
+              target_model: newRouteTargetModel.trim() || null,
               token_limit: Number(newRouteTokenLimit) || 0,
               cost_limit: r.cost_limit || 0,
               reasoning_effort: effortVal,
@@ -851,7 +1032,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
           return {
             id: r.route_id || r.id,
             upstream_key_id: r.upstream_key_id,
-            priority: idx,
+            priority: r.priority ?? idx,
             model_pattern: r.model_pattern || '*',
             token_limit: r.token_limit || 0,
             cost_limit: r.cost_limit || 0,
@@ -859,12 +1040,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
           };
         });
       } else {
-        const newPriority = currentRoutes.length;
+        const newPriority = currentRoutes.reduce((max: number, x: any) => Math.max(max, x.priority ?? 0), -1) + 1;
         updatedRoutes = [
           ...currentRoutes.map((r: any, idx: number) => ({
             id: r.route_id || r.id,
             upstream_key_id: r.upstream_key_id,
-            priority: idx,
+            priority: r.priority ?? idx,
             model_pattern: r.model_pattern || '*',
             token_limit: r.token_limit || 0,
             cost_limit: r.cost_limit || 0,
@@ -874,6 +1055,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
             upstream_key_id: newRouteKeyId,
             priority: newPriority,
             model_pattern: newRoutePattern.trim() || '*',
+            target_model: newRouteTargetModel.trim() || null,
             token_limit: Number(newRouteTokenLimit) || 0,
             cost_limit: 0,
             reasoning_effort: effortVal,
@@ -924,7 +1106,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     const updatedRoutes = routes.map((r: any, idx: number) => ({
       id: r.route_id,
       upstream_key_id: r.upstream_key_id,
-      priority: idx,
+      priority: r.priority ?? idx,
       model_pattern: r.model_pattern || '*',
       token_limit: r.token_limit || 0,
       cost_limit: r.cost_limit || 0,
@@ -965,6 +1147,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
       allowed_pools: '',
       allowed_models: '',
       include_metadata: true,
+    save_responses: true,
     });
     setShowAddCapyKeyModal(true);
   };
@@ -995,6 +1178,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
       allowed_pools: '',
       allowed_models: '',
       include_metadata: k.include_metadata !== 0,
+      save_responses: k.save_responses !== 0,
     });
     setSelectedModelPills(parsedModels);
     setShowAddCapyKeyModal(true);
@@ -1033,6 +1217,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
   const handleCreateCapyKey = async (e: React.FormEvent) => {
     e.preventDefault();
     setCapyKeyModalError(null);
+    // A CapyKey without a pool is refused by the gateway (403), so it is never saved without one
+    if (!newCapyKey.pool_id) {
+      setCapyKeyModalError(t('modal.capykey.pool_required'));
+      return;
+    }
     try {
       let allowedModels: string[] | undefined = undefined;
       if (!selectedModelPills.includes('*')) {
@@ -1052,8 +1241,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
           budget_cadence: newCapyKey.budget_cadence,
           budget_limit: Number(newCapyKey.budget_limit) || 0,
           budget_monthly_usd: newCapyKey.budget_type === 'usd' ? (Number(newCapyKey.budget_limit) || 0) : 0,
-          allowed_models: allowedModels,
+          allowed_models: allowedModels ?? null,
           include_metadata: newCapyKey.include_metadata,
+          save_responses: newCapyKey.save_responses,
         });
         setShowAddCapyKeyModal(false);
         setEditingCapyKeyId(null);
@@ -1070,6 +1260,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
           budget_monthly_usd: newCapyKey.budget_type === 'usd' ? (Number(newCapyKey.budget_limit) || 0) : 0,
           allowed_models: allowedModels,
           include_metadata: newCapyKey.include_metadata,
+          save_responses: newCapyKey.save_responses,
         });
 
         setShowAddCapyKeyModal(false);
@@ -1090,7 +1281,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
       await loadData();
       showToast(t('common.success'));
     } catch (err: any) {
-      showToast(err.message || 'Errore', false);
+      showToast(err.message || t('common.error_generic'), false);
     }
   };
 
@@ -1197,14 +1388,14 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
         ...prev,
         [keyId]: {
           loading: false,
-          msg: res.success ? `OK (${res.latency_ms}ms)` : (res.error || 'Errore'),
+          msg: res.success ? `OK (${res.latency_ms}ms)` : (res.error || t('common.error_generic')),
           ok: res.success,
         },
       }));
     } catch (err: any) {
       setCatalogTestingState((prev) => ({
         ...prev,
-        [keyId]: { loading: false, msg: err.message || 'Errore', ok: false },
+        [keyId]: { loading: false, msg: err.message || t('common.error_generic'), ok: false },
       }));
     }
   };
@@ -1302,6 +1493,67 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     }
   };
 
+  // Plural-aware translation: uses <key>_one / <key>_other
+  const tc = (key: string, count: number, params: Record<string, string | number> = {}) =>
+    t(count === 1 ? `${key}_one` : `${key}_other`, { count, ...params });
+
+  const appLabel = (app: { app_id: string; app_name: string }) =>
+    app.app_id === 'direct' ? t('app.direct') : app.app_name;
+
+  const copyText = async (text: string, id: string, setter: (v: string | null) => void) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setter(id);
+      setTimeout(() => setter(null), 1800);
+    } catch {
+      showToast(t('common.error'), false);
+    }
+  };
+
+  const lastUsedByKey = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const l of logs) {
+      if (!l.virtual_key_id) continue;
+      const prev = m.get(l.virtual_key_id) || 0;
+      if ((l.created_at || 0) > prev) m.set(l.virtual_key_id, l.created_at);
+    }
+    return m;
+  }, [logs]);
+
+
+  /** The server's technical reason in a few plain words; the original stays in the tooltip. */
+  const reasonText = (raw?: string | null): string => {
+    const e = raw || '';
+    if (/HTTP 401/.test(e)) return t('reason.key_refused');
+    if (/HTTP 402/.test(e)) return t('reason.no_credit');
+    if (/HTTP 429/.test(e)) return t('reason.rate_limit');
+    if (/HTTP 403/.test(e)) return t('reason.forbidden');
+    if (/timeout|timed out|no data within/i.test(e)) return t('reason.timeout');
+    if (/HTTP 5\d\d|refused|unreachable|unable to connect|interrupted/i.test(e)) return t('reason.down');
+    return e;
+  };
+  const pausedText = (until: number, raw?: string | null): string => {
+    const time = new Date(until).toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit' });
+    const reason = reasonText(raw);
+    return t('pools.route_paused', { time }) + (reason ? `: ${reason.charAt(0).toLowerCase()}${reason.slice(1)}` : '');
+  };
+
+  const attention = useMemo(() => {
+    const items: Array<{ id: string; name: string; text: string; tab: Tab }> = [];
+    for (const k of keys) {
+      if (!k.is_active) continue;
+      const until = k.in_cooldown ? k.cooldown_until || 0 : 0;
+      if (until) items.push({ id: k.id, name: k.name, tab: 'providers', text: pausedText(until, k.last_error) });
+      else if (k.last_error) items.push({ id: k.id, name: k.name, tab: 'providers', text: reasonText(k.last_error) });
+    }
+    for (const v of capyKeys as any[]) {
+      const spent = v.budget_type === 'tokens' ? v.current_spend_tokens : v.current_spend_usd;
+      const pct = v.budget_limit > 0 ? Math.floor(((spent || 0) / v.budget_limit) * 100) : 0;
+      if (v.is_active && pct >= 90) items.push({ id: v.id, name: v.name, tab: 'capykeys', text: t('attention.budget', { pct }) });
+    }
+    return items;
+  }, [keys, capyKeys, lang, t]);
+
   // Quota variables
   const quotaLimit = stats?.quota?.daily_token_limit || 0;
   const quotaUsed = stats?.quota?.current_daily_tokens || stats?.today?.total_tokens || 0;
@@ -1334,138 +1586,134 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
     return <Docs onBack={() => setCurrentView('dashboard')} capyKeys={capyKeys} />;
   }
 
+  const navItems = [
+    { id: 'analytics', label: t('nav.analytics'), count: 0, Icon: Activity },
+    { id: 'capykeys', label: t('nav.capykeys'), count: capyKeys.length, Icon: Key },
+    { id: 'pools', label: t('nav.pools'), count: pools.length, Icon: Layers },
+    { id: 'providers', label: t('nav.providers'), count: keys.length, Icon: Server },
+    { id: 'pricing', label: t('nav.pricing'), count: 0, Icon: Coins },
+    { id: 'logs', label: t('nav.logs'), count: 0, Icon: ScrollText },
+  ] as const;
+  const sideItemCls = 'flex items-center gap-3 w-full px-3 h-8 rounded-sm text-[13px] text-ink hover:bg-sunken transition-colors cursor-pointer text-left';
+
   return (
-    <div className="min-h-screen bg-canvas text-ink flex flex-col font-sans">
-      {/* Top Header - Clean, modern and spacious */}
-      <header className="border-b border-hairline bg-surface sticky top-0 z-20">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3.5 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <CapyLogo size={32} />
-            <div className="flex items-center gap-2">
-              <span className="font-bold text-lg tracking-tight">CapyLLM</span>
-            </div>
-          </div>
+    <div className="min-h-screen bg-canvas text-ink flex flex-col lg:flex-row font-sans">
+      {/* Mobile top bar */}
+      <div className="lg:hidden sticky top-0 z-30 flex items-center justify-between px-4 py-2.5 bg-surface border-b border-hairline">
+        <div className="flex items-center gap-2.5">
+          <CapyLogo size={32} />
+          <span className="font-bold text-lg tracking-tight">CapyLLM</span>
+        </div>
+        <button
+          type="button"
+          className="ds-btn ds-btn--secondary ds-btn--sm p-2"
+          aria-label={t('header.menu')}
+          onClick={() => setMobileNavOpen(true)}
+        >
+          <Menu size={16} />
+        </button>
+      </div>
+      {mobileNavOpen && (
+        <div className="lg:hidden fixed inset-0 z-40 bg-black/40" onClick={() => setMobileNavOpen(false)} />
+      )}
 
-          <div className="flex items-center gap-2 sm:gap-2.5">
-            {/* Docs & Guide Button */}
-            <button
-              type="button"
-              className="ds-btn ds-btn--secondary ds-btn--sm flex items-center gap-1.5 cursor-pointer"
-              onClick={() => setCurrentView('docs')}
-              title={t('header.docs')}
+      {/* Sidebar */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 w-64 bg-canvas border-r border-hairline flex flex-col transition-transform duration-150 lg:sticky lg:top-0 lg:h-screen lg:shrink-0 lg:translate-x-0 ${mobileNavOpen ? 'translate-x-0' : '-translate-x-full'}`}
+      >
+        <div className="flex items-center gap-3 px-4 h-[72px] border-b border-hairline shrink-0">
+          <CapyLogo size={44} />
+          <span className="font-bold text-xl tracking-tight">CapyLLM</span>
+        </div>
+
+        <nav className="flex flex-col gap-1 p-3 overflow-y-auto flex-1" aria-label="Sections">
+          {navItems.map(({ id, label, count, Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                aria-current={active ? 'page' : undefined}
+                className={`flex items-center gap-3 w-full px-3 h-10 rounded-sm text-sm font-medium transition-colors cursor-pointer text-left ${active ? 'bg-accent text-accent-on' : 'text-ink hover:bg-sunken'}`}
+                onClick={() => { setActiveTab(id); setMobileNavOpen(false); }}
+              >
+                <Icon size={17} className={active ? '' : 'text-muted'} />
+                <span className="flex-1 truncate">{label}</span>
+                {count > 0 && (
+                  <span className={`text-xs tabular-nums ${active ? '' : 'text-muted'}`}>{count}</span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="border-t border-hairline p-3 flex flex-col gap-0.5 shrink-0">
+          <button type="button" className={sideItemCls} onClick={() => { setMobileNavOpen(false); setCurrentView('docs'); }}>
+            <BookOpen size={16} className="text-muted" />
+            <span>{t('header.docs')}</span>
+          </button>
+          <button type="button" className={sideItemCls} onClick={() => { setMobileNavOpen(false); handleOpenSettings('telegram'); }}>
+            <Settings size={16} className="text-muted" />
+            <span className="flex-1">{t('header.settings')}</span>
+            {telegramConfig?.is_enabled && <span className="w-2 h-2 rounded-full bg-accent" />}
+          </button>
+          <button type="button" className={sideItemCls} onClick={handleOpenAbout}>
+            <Info size={16} className="text-muted" />
+            <span>{t('header.about')}</span>
+          </button>
+
+          {updateStatus?.update_available && updateStatus.release_url && (
+            <a
+              href={updateStatus.release_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3 py-1 text-xs font-semibold text-accent hover:underline"
             >
-              <BookOpen size={14} className="text-accent" />
-              <span className="hidden sm:inline">{t('header.docs')}</span>
-            </button>
+              {t('update.available', { version: updateStatus.latest_version || '' })}
+            </a>
+          )}
 
-            {/* Dark Mode */}
+          <div className="flex items-center justify-between gap-2 px-1 pt-2">
+            <div className="flex items-center rounded-xs border border-hairline p-0.5 font-semibold text-xs">
+              {(['it', 'en'] as const).map((l) => (
+                <button
+                  key={l}
+                  type="button"
+                  onClick={() => setLang(l)}
+                  className={`px-2 py-0.5 rounded-2xs transition-colors cursor-pointer ${lang === l ? 'bg-accent/15 text-ink font-bold' : 'text-muted hover:text-ink'}`}
+                >
+                  {l.toUpperCase()}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
-              className="ds-btn ds-btn--secondary ds-btn--sm flex items-center justify-center cursor-pointer p-2"
+              className="ds-btn ds-btn--secondary ds-btn--sm p-1.5"
               onClick={handleToggleTheme}
               title={t('header.theme_toggle')}
+              aria-label={t('header.theme_toggle')}
             >
               {dark ? <Sun size={14} /> : <Moon size={14} />}
             </button>
+          </div>
 
-            {/* System Menu Dropdown (Hamburger) */}
-            <div className="relative">
-              <button
-                type="button"
-                className="ds-btn ds-btn--secondary ds-btn--sm flex items-center gap-1.5 cursor-pointer relative"
-                onClick={() => setShowMenuDropdown(!showMenuDropdown)}
-                title={t('header.menu')}
-                aria-label={t('header.menu')}
-              >
-                <Menu size={15} />
-                <span className="text-xs text-muted hidden md:inline max-w-[150px] truncate">{user.email}</span>
-                {telegramConfig?.is_enabled && (
-                  <span className="w-2 h-2 rounded-full bg-accent absolute -top-0.5 -right-0.5" />
-                )}
-              </button>
-
-              {showMenuDropdown && (
-                <>
-                  <div
-                    className="fixed inset-0 z-30"
-                    onClick={() => setShowMenuDropdown(false)}
-                  />
-                  <div className="absolute right-0 mt-2 w-64 bg-surface border border-hairline rounded-sm shadow-float z-40 p-2 flex flex-col gap-1 animate-in fade-in zoom-in-95 duration-100 text-xs">
-                    {/* User Account Header */}
-                    <div className="p-2 border-b border-hairline flex flex-col gap-0.5">
-                      <span className="text-[10px] uppercase font-bold text-muted tracking-wider">{t('header.account')}</span>
-                      <div className="font-semibold text-ink truncate">{user.email}</div>
-                    </div>
-
-                    {/* Impostazioni */}
-                    <button
-                      type="button"
-                      onClick={() => { setShowMenuDropdown(false); handleOpenSettings('telegram'); }}
-                      className="flex items-center justify-between p-2 rounded-xs hover:bg-sunken text-ink transition-colors cursor-pointer text-left"
-                    >
-                      <div className="flex items-center gap-2">
-                        <Settings size={14} className="text-muted" />
-                        <span>{t('header.settings')}</span>
-                      </div>
-                      {telegramConfig?.is_enabled && (
-                        <span className="ds-badge ds-badge--accent text-[9px]">Attivo</span>
-                      )}
-                    </button>
-
-                    {/* Informazioni */}
-                    <button
-                      type="button"
-                      onClick={() => { setShowMenuDropdown(false); setShowAboutModal(true); }}
-                      className="flex items-center gap-2 p-2 rounded-xs hover:bg-sunken text-ink transition-colors cursor-pointer text-left"
-                    >
-                      <Info size={14} className="text-muted" />
-                      <span>{t('header.about')}</span>
-                    </button>
-
-                    <div className="border-t border-hairline my-1" />
-
-                    {/* Lingua */}
-                    <div className="p-2 flex items-center justify-between">
-                      <span className="text-muted">{t('header.language')}</span>
-                      <div className="flex items-center rounded-xs border border-hairline bg-surface p-0.5 font-semibold text-[11px]">
-                        <button
-                          type="button"
-                          onClick={() => setLang('it')}
-                          className={`px-2 py-0.5 rounded-2xs transition-colors cursor-pointer ${lang === 'it' ? 'bg-accent/15 text-accent font-bold' : 'text-muted hover:text-ink'}`}
-                        >
-                          IT
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setLang('en')}
-                          className={`px-2 py-0.5 rounded-2xs transition-colors cursor-pointer ${lang === 'en' ? 'bg-accent/15 text-accent font-bold' : 'text-muted hover:text-ink'}`}
-                        >
-                          EN
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="border-t border-hairline my-1" />
-
-                    {/* Disconnetti */}
-                    <button
-                      type="button"
-                      onClick={() => { setShowMenuDropdown(false); handleLogoutClick(); }}
-                      className="flex items-center gap-2 p-2 rounded-xs hover:bg-err/10 text-err-text transition-colors cursor-pointer text-left font-medium"
-                    >
-                      <LogOut size={14} />
-                      <span>{t('header.logout')}</span>
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
+          <div className="flex items-center gap-2 px-1 pt-2 mt-1 border-t border-hairline">
+            <span className="flex-1 min-w-0 text-xs text-muted truncate" title={user.email}>{user.email}</span>
+            <button
+              type="button"
+              onClick={() => { setMobileNavOpen(false); handleLogoutClick(); }}
+              className="p-1.5 rounded-sm text-err-text hover:bg-sunken cursor-pointer"
+              title={t('header.logout')}
+              aria-label={t('header.logout')}
+            >
+              <LogOut size={15} />
+            </button>
           </div>
         </div>
-      </header>
+      </aside>
 
-      {/* Main Container - Airy and elegant */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 flex flex-col gap-8">
+      {/* Main */}
+      <main className="flex-1 min-w-0 w-full px-4 sm:px-8 py-6 sm:py-8 flex flex-col gap-8">
         {/* Floating Toast Notification (Non-shifting) */}
         {toastNotice && (
           <div className="fixed bottom-6 right-6 z-50 p-3.5 rounded-sm border shadow-lg flex items-center gap-3 bg-surface border-ok-text text-ok-text animate-in fade-in slide-in-from-bottom-2 duration-150">
@@ -1485,107 +1733,175 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
           </div>
         )}
 
-        {/* 1. Primary Navigation Bar - 6 Clear & Well-Defined Tabs */}
-        <nav className="flex items-center justify-between border-b border-hairline pb-2 overflow-x-auto">
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <button
-              type="button"
-              className={`px-3 py-2 text-sm font-medium rounded-sm flex items-center gap-2 transition-all cursor-pointer ${activeTab === 'analytics' ? 'bg-surface border border-hairline font-semibold text-accent shadow-xs' : 'text-muted hover:text-ink'}`}
-              onClick={() => setActiveTab('analytics')}
-            >
-              <BarChart3 size={16} />
-              <span>{t('nav.analytics')}</span>
-            </button>
-            <button
-              type="button"
-              className={`px-3 py-2 text-sm font-medium rounded-sm flex items-center gap-2 transition-all cursor-pointer ${activeTab === 'capykeys' ? 'bg-surface border border-hairline font-semibold text-accent shadow-xs' : 'text-muted hover:text-ink'}`}
-              onClick={() => setActiveTab('capykeys')}
-            >
-              <Key size={16} />
-              <span>{t('nav.capykeys')}</span>
-              {capyKeys.length > 0 && <span className="ds-badge ds-badge--sm text-xs">{capyKeys.length}</span>}
-            </button>
-            <button
-              type="button"
-              className={`px-3 py-2 text-sm font-medium rounded-sm flex items-center gap-2 transition-all cursor-pointer ${activeTab === 'pools' ? 'bg-surface border border-hairline font-semibold text-accent shadow-xs' : 'text-muted hover:text-ink'}`}
-              onClick={() => setActiveTab('pools')}
-            >
-              <Layers size={16} />
-              <span>{t('nav.pools')}</span>
-              {pools.length > 0 && <span className="ds-badge ds-badge--sm text-xs">{pools.length}</span>}
-            </button>
-            <button
-              type="button"
-              className={`px-3 py-2 text-sm font-medium rounded-sm flex items-center gap-2 transition-all cursor-pointer ${activeTab === 'providers' ? 'bg-surface border border-hairline font-semibold text-accent shadow-xs' : 'text-muted hover:text-ink'}`}
-              onClick={() => setActiveTab('providers')}
-            >
-              <Cpu size={16} />
-              <span>{t('nav.providers')}</span>
-              {keys.length > 0 && <span className="ds-badge ds-badge--sm text-xs">{keys.length}</span>}
-            </button>
-            <button
-              type="button"
-              className={`px-3 py-2 text-sm font-medium rounded-sm flex items-center gap-2 transition-all cursor-pointer ${activeTab === 'pricing' ? 'bg-surface border border-hairline font-semibold text-accent shadow-xs' : 'text-muted hover:text-ink'}`}
-              onClick={() => setActiveTab('pricing')}
-            >
-              <Coins size={16} />
-              <span>{t('nav.pricing')}</span>
-            </button>
-            <button
-              type="button"
-              className={`px-3 py-2 text-sm font-medium rounded-sm flex items-center gap-2 transition-all cursor-pointer ${activeTab === 'logs' ? 'bg-surface border border-hairline font-semibold text-accent shadow-xs' : 'text-muted hover:text-ink'}`}
-              onClick={() => setActiveTab('logs')}
-            >
-              <Activity size={16} />
-              <span>{t('nav.logs')}</span>
-            </button>
-          </div>
-        </nav>
-
         {/* ========================================================================= */}
         {/* VIEW 1: STATISTICHE (ANALYTICS - AIRY OPENAI / OPENROUTER STYLE) */}
         {/* ========================================================================= */}
         {activeTab === 'analytics' && (
           <div className="flex flex-col gap-8 animate-in fade-in duration-150">
-            {/* Zero-to-One Onboarding banner if no keys added yet */}
-            {keys.length === 0 && (
-              <div className="p-6 bg-surface border border-hairline rounded-sm shadow-card flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-                <div className="flex items-start gap-3.5">
-                  <div className="p-2.5 rounded-sm bg-accent/10 text-accent shrink-0">
-                    <Sparkles size={24} />
-                  </div>
-                  <div>
-                    <h3 className="font-bold text-base text-ink">{t('analytics.onboarding_title')}</h3>
-                    <p className="text-sm text-muted mt-1 leading-relaxed">
-                      {t('analytics.onboarding_desc')}
+            <div>
+              <h2 className="text-2xl font-bold tracking-tight text-ink">{t('nav.analytics')}</h2>
+              <p className="text-xs text-muted mt-0.5">{t('analytics.page_desc')}</p>
+            </div>
+            {/* Only when something needs the administrator: providers paused or refused, budgets almost used up */}
+            {updateStatus?.updated && (
+              <section className="flex flex-wrap items-start justify-between gap-4 border border-hairline rounded-sm bg-surface p-5">
+                <div className="min-w-0 text-sm">
+                  <h3 className="text-base font-semibold text-ink">{t('updated.title', { from: updateStatus.updated.from, to: updateStatus.updated.to })}</h3>
+                  {updateStatus.updated.backup && (
+                    <p className="mt-1 text-body">
+                      {t('updated.backup')} <span className="break-all select-all">{updateStatus.updated.backup}</span>
                     </p>
-                  </div>
+                  )}
+                  <a
+                    className="mt-1 inline-block text-accent font-medium hover:underline"
+                    href={`https://github.com/bertigiacomo/capyllm/blob/v${updateStatus.updated.to}/CHANGELOG.md`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {t('updated.news')}
+                  </a>
                 </div>
                 <button
                   type="button"
-                  className="ds-btn ds-btn--primary whitespace-nowrap self-stretch sm:self-auto"
-                  onClick={() => setShowAddKeyModal(true)}
+                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                  onClick={() => {
+                    dismissUpdateNotice()
+                      .then(() => setUpdateStatus((s) => (s ? { ...s, updated: null } : s)))
+                      .catch((err: any) => showToast(err.message, false));
+                  }}
                 >
-                  {t('analytics.onboarding_btn')}
+                  {t('updated.ok')}
                 </button>
-              </div>
+              </section>
             )}
+            {attention.length > 0 && (
+              <section className="flex flex-col gap-3 border border-hairline rounded-sm bg-surface p-5">
+                <h3 className="text-base font-semibold text-ink">{t('attention.title')}</h3>
+                <ul className="flex flex-col divide-y divide-hairline">
+                  {attention.map((a) => (
+                    <li key={a.id} className="py-2.5 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-sm">
+                      <span className="min-w-0">
+                        <span className="font-semibold text-ink">{a.name}</span>{' '}
+                        <span className="text-body">{a.text}</span>
+                      </span>
+                      <button type="button" className="text-accent font-medium hover:underline cursor-pointer" onClick={() => setActiveTab(a.tab)}>
+                        {t('attention.open')}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+            {/* Getting started: one flat block, shown until traffic exists, then collapsible */}
+            {(() => {
+              const baseUrl = `${window.location.origin}/v1`;
+              const curlSnippet = `curl ${baseUrl}/chat/completions \\\n  -H "Authorization: Bearer YOUR_CAPYKEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "gpt-4o", "messages": [{"role": "user", "content": "Hello"}]}'`;
+              const sdkSnippet = `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: "${baseUrl}",\n  apiKey: "YOUR_CAPYKEY",\n});\n\nconst res = await client.chat.completions.create({\n  model: "gpt-4o",\n  messages: [{ role: "user", content: "Hello" }],\n});`;
+              const noTraffic = (stats?.total_requests || 0) === 0;
+              if (!stats || !noTraffic) return null;
+              const open = quickStartOpen ?? true;
+              const snippets: Array<{ id: string; label: string; code: string }> = [
+                { id: 'curl', label: t('qs.curl'), code: curlSnippet },
+                { id: 'sdk', label: t('qs.sdk'), code: sdkSnippet },
+              ];
+              return (
+                <section className="flex flex-col gap-4 border border-hairline rounded-sm bg-surface p-5">
+                  <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                    <div>
+                      <h2 className="text-base font-semibold text-ink">
+                        {keys.length === 0 ? t('analytics.onboarding_title') : t('qs.title')}
+                      </h2>
+                      <p className="text-sm text-muted mt-1 max-w-prose">
+                        {keys.length === 0 ? t('analytics.onboarding_desc') : t('qs.desc')}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {keys.length === 0 && (
+                        <button type="button" className="ds-btn ds-btn--primary" onClick={() => setShowAddKeyModal(true)}>
+                          {t('analytics.onboarding_btn')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="ds-btn ds-btn--secondary"
+                        aria-expanded={open}
+                        onClick={() => setQuickStartOpen(!open)}
+                      >
+                        {open ? t('qs.hide') : t('qs.show')}
+                      </button>
+                    </div>
+                  </div>
+
+                  {open && (
+                    <div className="flex flex-col gap-4 pt-4 border-t border-hairline">
+                      <div className="flex flex-col gap-1.5">
+                        <span className="text-xs font-medium text-muted">{t('qs.base_url')}</span>
+                        <div className="flex items-center justify-between gap-3">
+                          <code className="text-sm font-mono text-ink select-all break-all">{baseUrl}</code>
+                          <button
+                            type="button"
+                            className="ds-btn ds-btn--ghost ds-btn--sm whitespace-nowrap"
+                            onClick={() => copyText(baseUrl, 'base', setCopiedSnippet)}
+                          >
+                            {copiedSnippet === 'base' ? t('qs.copied') : t('qs.copy')}
+                          </button>
+                        </div>
+                      </div>
+
+                      <p className="text-sm text-muted">
+                        {t('qs.key_hint')}
+                        {capyKeys.length === 0 && (
+                          <>
+                            {' '}
+                            <button
+                              type="button"
+                              className="text-accent font-medium hover:underline cursor-pointer"
+                              onClick={() => setActiveTab('capykeys')}
+                            >
+                              {t('qs.create_key')}
+                            </button>
+                          </>
+                        )}
+                      </p>
+
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                        {snippets.map((sn) => (
+                          <div key={sn.id} className="flex flex-col gap-1.5 min-w-0">
+                            <div className="flex justify-between items-center">
+                              <span className="text-xs font-medium text-muted">{sn.label}</span>
+                              <button
+                                type="button"
+                                className="text-xs text-accent font-medium hover:underline cursor-pointer"
+                                onClick={() => copyText(sn.code, sn.id, setCopiedSnippet)}
+                              >
+                                {copiedSnippet === sn.id ? t('qs.copied') : t('qs.copy')}
+                              </button>
+                            </div>
+                            <pre className="p-3 bg-sunken rounded-sm text-xs font-mono text-ink overflow-x-auto whitespace-pre">{sn.code}</pre>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
 
             {/* Daily Quota Hero Meter (if quota limit configured, e.g. 2.5M OpenAI) */}
             {quotaLimit > 0 && (
-              <div className="p-6 bg-surface border border-hairline rounded-sm shadow-card flex flex-col gap-3">
+              <div className="p-5 bg-surface border border-hairline rounded-sm flex flex-col gap-3">
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
                   <div>
-                    <span className="text-xs uppercase tracking-wider font-semibold text-muted">{t('analytics.quota_title')}</span>
+                    <span className="text-xs font-medium text-muted">{t('analytics.quota_title')}</span>
                     <h2 className="text-2xl font-bold tracking-tight text-ink mt-0.5">
-                      {t('analytics.quota_used', { used: quotaUsed.toLocaleString(), limit: quotaLimit.toLocaleString() })}
+                      {t('analytics.quota_used', { used: quotaUsed.toLocaleString(lang), limit: quotaLimit.toLocaleString(lang) })}
                     </h2>
                   </div>
                   <div className="flex items-center gap-2">
                     <span className={`ds-badge text-xs font-semibold ${quotaPct >= 90 ? 'ds-badge--err' : quotaPct >= 70 ? 'ds-badge--warn' : 'ds-badge--accent'}`}>
                       {t('analytics.quota_pct', { pct: quotaPct })}
                     </span>
-                    <span className="text-xs text-muted">{t('analytics.quota_reset')}</span>
+                    <span className="text-xs text-muted">{t('analytics.quota_reset', { hour: `${String(stats?.daily_reset_hour ?? 0).padStart(2, '0')}:00` })}</span>
                   </div>
                 </div>
 
@@ -1599,30 +1915,33 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
             )}
 
             {/* 4 Clean Metric Cards */}
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-              <div className="p-5 bg-surface border border-hairline rounded-sm shadow-xs flex flex-col gap-1.5">
-                <span className="text-xs font-medium text-muted">{t('analytics.kpi_tokens_today')}</span>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-px bg-hairline border border-hairline rounded-sm overflow-hidden">
+              <div className="p-5 bg-surface flex flex-col gap-1.5">
+                <span className="text-xs font-medium text-muted">
+                  {quotaLimit > 0 ? t('analytics.kpi_requests_today') : t('analytics.kpi_tokens_today')}
+                </span>
                 <div className="text-2xl font-bold tracking-tight text-ink">
-                  {(stats?.today?.total_tokens || 0).toLocaleString()}
+                  {(quotaLimit > 0 ? (stats?.today?.requests || 0) : (stats?.today?.total_tokens || 0)).toLocaleString(lang)}
                 </div>
-                <div className="text-xs text-muted flex items-center gap-1.5">
-                  <span>{(stats?.today?.prompt_tokens || 0).toLocaleString()} in</span>
-                  <span>•</span>
-                  <span>{(stats?.today?.completion_tokens || 0).toLocaleString()} out</span>
+                <div className="text-xs text-muted">
+                  {t('analytics.kpi_requests_today_detail', {
+                    in: (stats?.today?.prompt_tokens || 0).toLocaleString(lang),
+                    out: (stats?.today?.completion_tokens || 0).toLocaleString(lang),
+                  })}
                 </div>
               </div>
 
-              <div className="p-5 bg-surface border border-hairline rounded-sm shadow-xs flex flex-col gap-1.5">
+              <div className="p-5 bg-surface flex flex-col gap-1.5">
                 <span className="text-xs font-medium text-muted">{t('analytics.kpi_requests')}</span>
                 <div className="text-2xl font-bold tracking-tight text-ink">
-                  {(stats?.total_requests || 0).toLocaleString()}
+                  {(stats?.total_requests || 0).toLocaleString(lang)}
                 </div>
                 <div className="text-xs text-muted">
                   {t('analytics.kpi_requests_success', { pct: stats?.error_rate_pct !== undefined ? Number((100 - stats.error_rate_pct).toFixed(1)) : 100 })}
                 </div>
               </div>
 
-              <div className="p-5 bg-surface border border-hairline rounded-sm shadow-xs flex flex-col gap-1.5">
+              <div className="p-5 bg-surface flex flex-col gap-1.5">
                 <span className="text-xs font-medium text-muted">{t('analytics.kpi_latency')}</span>
                 <div className="text-2xl font-bold tracking-tight text-ink">
                   {stats?.avg_latency_ms || 0}<span className="text-sm font-normal text-muted">ms</span>
@@ -1632,7 +1951,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                 </div>
               </div>
 
-              <div className="p-5 bg-surface border border-hairline rounded-sm shadow-xs flex flex-col gap-1.5">
+              <div className="p-5 bg-surface flex flex-col gap-1.5">
                 <span className="text-xs font-medium text-muted">{t('analytics.kpi_spend')}</span>
                 <div className="text-2xl font-bold tracking-tight text-ink">
                   ${(stats?.total_spend_usd || 0).toFixed(4)}
@@ -1645,27 +1964,29 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
 
             {/* 24-Hour Activity Chart (Hourly Token / Request Volume) */}
             {stats?.hourly_activity && stats.hourly_activity.length > 0 && (
-              <div className="p-6 bg-surface border border-hairline rounded-sm shadow-xs flex flex-col gap-4">
+              <div className="p-6 bg-surface border border-hairline rounded-sm flex flex-col gap-4">
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 border-b border-hairline pb-3">
                   <div>
-                    <h3 className="font-bold text-base text-ink">{t('analytics.activity_title')}</h3>
+                    <h3 className="font-semibold text-base text-ink">{t('analytics.activity_title')}</h3>
                     <p className="text-xs text-muted mt-0.5">{t('analytics.activity_desc')}</p>
                   </div>
-                  <div className="text-xs text-muted bg-sunken px-2.5 py-1 rounded-sm border border-hairline">
+                  <div className="text-xs text-muted tabular-nums">
                     {hoveredHourIndex !== null && stats.hourly_activity[hoveredHourIndex] ? (
                       <span className="font-semibold text-ink">
-                        {stats.hourly_activity[hoveredHourIndex].label} UTC: {stats.hourly_activity[hoveredHourIndex].tokens.toLocaleString()} token • {stats.hourly_activity[hoveredHourIndex].requests} req • ${stats.hourly_activity[hoveredHourIndex].cost_usd.toFixed(4)}
+                        {stats.hourly_activity[hoveredHourIndex].label} UTC: {stats.hourly_activity[hoveredHourIndex].tokens.toLocaleString(lang)} token • {stats.hourly_activity[hoveredHourIndex].requests} req • ${stats.hourly_activity[hoveredHourIndex].cost_usd.toFixed(4)}
                       </span>
                     ) : (
                       <span>
-                        Ultime 24h: {stats.hourly_activity.reduce((acc, h) => acc + h.tokens, 0).toLocaleString()} token instradati
+                        {t('analytics.activity_total', { tokens: stats.hourly_activity.reduce((acc, h) => acc + h.tokens, 0).toLocaleString(lang) })}
                       </span>
                     )}
                   </div>
                 </div>
 
                 {/* 24 Bars */}
-                {(() => {
+                {stats.hourly_activity.every((h) => h.tokens === 0 && h.requests === 0) ? (
+                  <p className="py-8 text-sm text-muted">{t('analytics.activity_empty')}</p>
+                ) : (() => {
                   const maxTokens = Math.max(...stats.hourly_activity.map((h) => h.tokens), 100);
                   return (
                     <div className="flex flex-col gap-2">
@@ -1696,7 +2017,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                       </div>
 
                       {/* X-Axis Time Labels */}
-                      <div className="flex justify-between items-center text-[10px] text-muted font-mono px-1 border-t border-hairline pt-1.5">
+                      <div className="flex justify-between items-center text-xs text-muted px-1 border-t border-hairline pt-1.5">
                         <span>{t('analytics.activity_24h_ago')}</span>
                         <span>-18h</span>
                         <span>-12h</span>
@@ -1709,13 +2030,29 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
               </div>
             )}
 
+            {/* Range selector for the breakdown panels */}
+            <div className="flex items-center gap-2 flex-wrap -mb-4" role="group" aria-label={t('analytics.range_label')}>
+              <span className="text-xs text-muted">{t('analytics.range_label')}</span>
+              {(['today', '7d', 'all'] as StatsRange[]).map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  className="ds-chip"
+                  aria-pressed={statsRange === r}
+                  onClick={() => setStatsRange(r)}
+                >
+                  {r === 'today' ? t('analytics.range_today') : r === '7d' ? t('analytics.range_7d') : t('analytics.range_all')}
+                </button>
+              ))}
+            </div>
+
             {/* Side-by-Side Breakdown: By App & By Model */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {/* Box 1: Consumo per App (CapyKeys) */}
-              <div className="p-6 bg-surface border border-hairline rounded-sm shadow-xs flex flex-col gap-4">
+              <div className="p-6 bg-surface border border-hairline rounded-sm flex flex-col gap-4">
                 <div className="flex justify-between items-center border-b border-hairline pb-3">
                   <div>
-                    <h3 className="font-bold text-base text-ink">{t('analytics.by_app_title')}</h3>
+                    <h3 className="font-semibold text-base text-ink">{t('analytics.by_app_title')}</h3>
                     <p className="text-xs text-muted mt-0.5">{t('analytics.by_app_desc')}</p>
                   </div>
                   <button
@@ -1724,7 +2061,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     onClick={() => setActiveTab('capykeys')}
                   >
                     <span>{t('analytics.by_app_manage')}</span>
-                    <ArrowRight size={13} />
                   </button>
                 </div>
 
@@ -1737,12 +2073,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     {stats.by_app.map((app) => (
                       <div key={app.app_id} className="flex flex-col gap-1.5">
                         <div className="flex justify-between items-center text-xs">
-                          <span className="font-semibold text-ink flex items-center gap-1.5">
-                            <Key size={13} className="text-accent" />
-                            <span>{app.app_name}</span>
-                          </span>
+                          <span className="font-medium text-ink">{appLabel(app)}</span>
                           <span className="text-muted">
-                            {t('analytics.by_app_detail', { tokens: app.total_tokens.toLocaleString(), pct: app.percentage, cost: app.cost_usd.toFixed(4) })}
+                            {t('analytics.by_app_detail', { tokens: app.total_tokens.toLocaleString(lang), pct: app.percentage, cost: app.cost_usd.toFixed(4) })}
                           </span>
                         </div>
                         <div className="w-full bg-sunken h-2 rounded-sm overflow-hidden">
@@ -1758,10 +2091,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
               </div>
 
               {/* Box 2: Ripartizione per Modello e Fornitore */}
-              <div className="p-6 bg-surface border border-hairline rounded-sm shadow-xs flex flex-col gap-4">
+              <div className="p-6 bg-surface border border-hairline rounded-sm flex flex-col gap-4">
                 <div className="flex justify-between items-center border-b border-hairline pb-3">
                   <div>
-                    <h3 className="font-bold text-base text-ink">{t('analytics.by_model_title')}</h3>
+                    <h3 className="font-semibold text-base text-ink">{t('analytics.by_model_title')}</h3>
                     <p className="text-xs text-muted mt-0.5">{t('analytics.by_model_desc')}</p>
                   </div>
                   <button
@@ -1770,7 +2103,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     onClick={() => setActiveTab('providers')}
                   >
                     <span>{t('analytics.by_model_manage')}</span>
-                    <ArrowRight size={13} />
                   </button>
                 </div>
 
@@ -1792,16 +2124,15 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                             <span className="font-medium text-ink group-hover:text-accent transition-colors truncate max-w-[220px] sm:max-w-[340px]" title={m.model}>
                               {m.model}
                             </span>
-                            <BarChart3 size={12} className="text-accent opacity-70 group-hover:opacity-100 shrink-0" />
-                            <span className="ds-badge text-[10px] py-0 px-1 shrink-0">{m.provider}</span>
+                            <span className="text-xs text-muted shrink-0">{m.provider}</span>
                           </div>
-                          <span className="text-muted shrink-0 text-right font-mono text-[11px]">
-                            {t('analytics.by_model_detail', { tokens: m.total_tokens.toLocaleString(), latency: m.avg_latency_ms })}
+                          <span className="text-muted shrink-0 text-right text-xs">
+                            {t('analytics.by_model_detail', { tokens: m.total_tokens.toLocaleString(lang), latency: m.avg_latency_ms })}
                           </span>
                         </div>
                         <div className="w-full bg-sunken h-2 rounded-sm overflow-hidden">
                           <div
-                            className="bg-ink h-full rounded-sm transition-all duration-300"
+                            className="bg-accent h-full rounded-sm transition-all duration-300"
                             style={{ width: `${Math.max(m.percentage, 4)}%` }}
                           />
                         </div>
@@ -1821,22 +2152,21 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
           <div className="flex flex-col gap-6 animate-in fade-in duration-150">
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
               <div>
-                <h2 className="text-lg font-bold text-ink">{t('keys.title')}</h2>
+                <h2 className="text-2xl font-bold tracking-tight text-ink">{t('keys.title')}</h2>
                 <p className="text-xs text-muted mt-0.5">
                   {t('keys.desc')}
                 </p>
               </div>
               <button
                 type="button"
-                className="ds-btn ds-btn--primary ds-btn--sm flex items-center gap-1.5"
+                className="ds-btn ds-btn--primary ds-btn--sm"
                 onClick={handleOpenAddCapyKeyModal}
               >
-                <Plus size={15} />
-                <span>{t('keys.create_btn')}</span>
+                {t('keys.create_btn')}
               </button>
             </div>
 
-            <div className="bg-surface border border-hairline rounded-sm shadow-xs overflow-hidden">
+            <div className="bg-surface border border-hairline rounded-sm overflow-hidden">
               <div className="ds-table-wrap">
                 <table className="ds-table">
                   <thead>
@@ -1873,26 +2203,36 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                         return (
                           <tr key={vk.id}>
                             <td>
-                              <div className="font-semibold text-ink flex items-center gap-1.5">
-                                <Key size={14} className="text-accent" />
-                                <span>{vk.name}</span>
+                              <div className="font-semibold text-ink">{vk.name}</div>
+                              <div className="flex items-center gap-1.5 text-xs text-muted">
+                                <span className="">{vk.key_prefix}...</span>
+                                <button
+                                  type="button"
+                                  className="text-muted hover:text-ink cursor-pointer p-0.5"
+                                  title={copiedPrefixId === vk.id ? t('keys.copied_prefix') : t('keys.copy_prefix')}
+                                  aria-label={t('keys.copy_prefix')}
+                                  onClick={() => copyText(vk.key_prefix, vk.id, setCopiedPrefixId)}
+                                >
+                                  {copiedPrefixId === vk.id ? <Check size={12} className="text-ok-text" /> : <Copy size={12} />}
+                                </button>
                               </div>
-                              <span className="text-xs text-muted">{vk.key_prefix}...</span>
+                              {lastUsedByKey.get(vk.id) ? (
+                                <div className="text-xs text-muted mt-0.5">
+                                  {t('keys.last_used', { time: new Date(lastUsedByKey.get(vk.id) as number).toLocaleString(lang) })}
+                                </div>
+                              ) : null}
                             </td>
                             <td>
-                              <span className="ds-badge text-xs font-semibold flex items-center gap-1 w-fit">
-                                <Layers size={11} className="text-accent" />
-                                <span>{vk.pool_name || vk.pool_id || t('keys.no_pool')}</span>
-                              </span>
+                              <span className="text-xs text-ink">{vk.pool_name || vk.pool_id || t('keys.no_pool')}</span>
                             </td>
                             <td className="w-56">
                               {limit > 0 ? (
                                 <div className="flex flex-col gap-1">
                                   <div className="flex justify-between items-center text-xs">
                                     <span className="font-medium">
-                                      {isTokenBudget ? `${currentSpend.toLocaleString()} / ${limit.toLocaleString()}` : `$${currentSpend.toFixed(2)} / $${limit.toFixed(2)}`}
+                                      {isTokenBudget ? `${currentSpend.toLocaleString(lang)} / ${limit.toLocaleString(lang)}` : `$${currentSpend.toFixed(2)} / $${limit.toFixed(2)}`}
                                     </span>
-                                    <span className="text-[11px] text-muted">{cadenceLabel}</span>
+                                    <span className="text-xs text-muted">{cadenceLabel}</span>
                                   </div>
                                   <div
                                     className={`ds-progress ${pct >= 90 ? 'ds-progress--err' : pct >= 70 ? 'ds-progress--warn' : 'ds-progress--ok'} h-1.5`}
@@ -1904,7 +2244,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                               ) : (
                                 <span className="text-xs text-muted">
                                   {isTokenBudget
-                                    ? `${t('providers.no_limit')} (${currentSpend.toLocaleString()} token)`
+                                    ? `${t('providers.no_limit')} (${currentSpend.toLocaleString(lang)} token)`
                                     : `${t('providers.no_limit')} ($${currentSpend.toFixed(4)})`}
                                 </span>
                               )}
@@ -1914,7 +2254,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                             </td>
                             <td>
                               {vk.is_active ? (
-                                <span className="ds-badge ds-badge--ok text-xs">{t('keys.status_active')}</span>
+                                <span className="text-xs text-ink">{t('keys.status_active')}</span>
                               ) : (
                                 <span className="ds-badge ds-badge--err text-xs">{t('keys.status_revoked')}</span>
                               )}
@@ -1923,26 +2263,27 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                               <div className="flex items-center justify-end gap-2">
                                 <button
                                   type="button"
-                                  className="ds-btn ds-btn--secondary ds-btn--sm text-xs flex items-center gap-1"
+                                  className="ds-btn ds-btn--secondary ds-btn--sm text-xs"
                                   onClick={() => handleOpenEditCapyKey(vk)}
                                   title={t('keys.action_edit')}
                                 >
-                                  <Pencil size={12} />
-                                  <span>{t('common.edit')}</span>
+                                  {t('common.edit')}
                                 </button>
                                 <button
                                   type="button"
-                                  className="ds-btn ds-btn--secondary ds-btn--sm text-xs"
-                                  onClick={() => handleResetCapyKeySpend(vk.id)}
+                                  className="ds-btn ds-btn--ghost ds-btn--sm"
+                                  aria-haspopup="menu"
+                                  aria-expanded={keyMenu?.id === vk.id}
+                                  aria-label={t('keys.more_actions')}
+                                  title={t('keys.more_actions')}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (keyMenu?.id === vk.id) { setKeyMenu(null); return; }
+                                    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                                    setKeyMenu({ id: vk.id, top: r.bottom + 4, right: window.innerWidth - r.right });
+                                  }}
                                 >
-                                  {t('keys.action_reset')}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="ds-btn ds-btn--ghost ds-btn--sm text-xs text-err-text hover:bg-err/10"
-                                  onClick={() => handleDeleteCapyKey(vk.id)}
-                                >
-                                  {t('keys.action_revoke')}
+                                  <MoreHorizontal size={15} />
                                 </button>
                               </div>
                             </td>
@@ -1954,6 +2295,32 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                 </table>
               </div>
             </div>
+
+            {keyMenu && (
+              <div
+                role="menu"
+                className="ds-menu fixed z-50"
+                style={{ top: keyMenu.top, right: keyMenu.right }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ds-menu__item"
+                  onClick={() => { const id = keyMenu.id; setKeyMenu(null); handleResetCapyKeySpend(id); }}
+                >
+                  {t('keys.action_reset')}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ds-menu__item ds-menu__item--danger"
+                  onClick={() => { const id = keyMenu.id; setKeyMenu(null); handleDeleteCapyKey(id); }}
+                >
+                  {t('keys.action_revoke')}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -1964,7 +2331,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
           <div className="flex flex-col gap-6 animate-in fade-in duration-150">
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
               <div>
-                <h2 className="text-lg font-bold text-ink">{t('pools.title')}</h2>
+                <h2 className="text-2xl font-bold tracking-tight text-ink">{t('pools.title')}</h2>
                 <p className="text-xs text-muted mt-0.5">
                   {t('pools.desc')}
                 </p>
@@ -1974,40 +2341,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                 className="ds-btn ds-btn--primary ds-btn--sm flex items-center gap-1.5"
                 onClick={handleOpenAddPool}
               >
-                <Plus size={15} />
                 <span>{t('pools.create_btn')}</span>
               </button>
             </div>
 
-            {/* Routing & Normalization Info Banner (Permanently Dismissible) */}
-            {!hidePoolRoutingBanner && (
-              <div className="p-3.5 bg-sunken/60 border border-hairline rounded-sm flex items-start sm:items-center justify-between gap-3 text-xs leading-relaxed">
-                <div className="flex items-start gap-2.5">
-                  <Sliders size={15} className="text-muted shrink-0 mt-0.5" />
-                  <div className="text-muted">
-                    <span className="font-semibold text-ink mr-1.5">{t('pools.routing_banner_title')}:</span>
-                    {t('pools.routing_banner_desc')}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHidePoolRoutingBanner(true);
-                    try {
-                      localStorage.setItem('capy_pool_routing_dismissed', '1');
-                    } catch {}
-                  }}
-                  className="text-xs text-muted hover:text-ink shrink-0 underline decoration-dotted transition-colors ml-2 cursor-pointer"
-                >
-                  {t('pools.routing_banner_dismiss')}
-                </button>
-              </div>
-            )}
-
             {pools.length === 0 ? (
               <div className="p-12 text-center bg-surface border border-hairline rounded-sm">
-                <Layers size={32} className="mx-auto text-muted mb-2" />
-                <h3 className="font-bold text-sm text-ink">{t('pools.empty')}</h3>
+                <h3 className="font-semibold text-sm text-ink">{t('pools.empty')}</h3>
                 <p className="text-xs text-muted mt-1 max-w-md mx-auto">
                   {t('pools.empty_desc')}
                 </p>
@@ -2030,21 +2370,15 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   const routes: any[] = p.routes || [];
 
                   return (
-                    <div key={p.id} className="p-6 bg-surface border border-hairline rounded-sm shadow-xs flex flex-col gap-4">
+                    <div key={p.id} className="p-6 bg-surface border border-hairline rounded-sm flex flex-col gap-4">
                       {/* Pool Header */}
                       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 border-b border-hairline pb-4">
                         <div className="flex items-center gap-3">
-                          <div className="p-2.5 rounded-sm bg-accent/10 text-accent">
-                            <Layers size={20} />
-                          </div>
                           <div>
                             <div className="flex items-center gap-2 flex-wrap">
-                              <h3 className="font-bold text-base text-ink">{p.name}</h3>
-                              <span className="text-xs font-mono text-muted bg-sunken px-1.5 py-0.5 rounded-xs border border-hairline">{p.id}</span>
+                              <h3 className="font-semibold text-base text-ink" title={p.id}>{p.name}</h3>
                             </div>
-                            <p className="text-xs text-muted mt-0.5">
-                              {p.description || t('pools.no_description')}
-                            </p>
+                            {p.description && <p className="text-xs text-muted mt-0.5">{p.description}</p>}
                           </div>
                         </div>
 
@@ -2055,7 +2389,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                             onClick={() => handleOpenEditPool(p)}
                             title={t('pools.action_edit')}
                           >
-                            <Pencil size={13} />
                             <span>{t('common.edit')}</span>
                           </button>
                           <button
@@ -2063,7 +2396,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                             className="ds-btn ds-btn--secondary ds-btn--sm text-xs flex items-center gap-1.5"
                             onClick={() => handleOpenAddRoute(p)}
                           >
-                            <Plus size={13} />
                             <span>{t('pools.add_key_to_pool')}</span>
                           </button>
                           <button
@@ -2072,18 +2404,18 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                             onClick={() => handleDeletePool(p.id)}
                             title={t('common.delete')}
                           >
-                            <Trash2 size={14} />
+                            <Trash2 size={14} aria-label={t('common.delete')} />
                           </button>
                         </div>
                       </div>
 
                       {/* Pool Budget Bar */}
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-3 bg-sunken rounded-sm border border-hairline text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 py-3 border-b border-hairline text-xs">
                         <div className="flex flex-col gap-1">
                           <span className="text-muted font-medium">{t('pools.autonomous_budget')}</span>
                           <span className="font-semibold text-ink">
                             {limit > 0 ? (
-                              isTokenBudget ? `${limit.toLocaleString()} token (${cadenceLabel})` : `$${limit.toFixed(2)} (${cadenceLabel})`
+                              isTokenBudget ? `${limit.toLocaleString(lang)} token (${cadenceLabel})` : `$${limit.toFixed(2)} (${cadenceLabel})`
                             ) : (
                               t('pools.no_limit')
                             )}
@@ -2094,12 +2426,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                           <span className="text-muted font-medium">{t('pools.current_spend')}</span>
                           <div className="flex items-center gap-2">
                             <span className="font-semibold text-ink">
-                              {isTokenBudget ? `${currentSpend.toLocaleString()} token` : `$${currentSpend.toFixed(4)}`}
+                              {isTokenBudget ? `${currentSpend.toLocaleString(lang)} token` : `$${currentSpend.toFixed(4)}`}
                             </span>
                             {limit > 0 && (
-                              <span className={`ds-badge text-[10px] font-semibold ${pct >= 90 ? 'ds-badge--err' : pct >= 70 ? 'ds-badge--warn' : 'ds-badge--ok'}`}>
-                                {pct}%
-                              </span>
+                              <span className={pct >= 90 ? 'text-err-text font-semibold' : pct >= 70 ? 'text-warn-text font-semibold' : 'text-muted'}>{pct}%</span>
                             )}
                           </div>
                           {limit > 0 && (
@@ -2115,15 +2445,25 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                         <div className="flex flex-col gap-1">
                           <span className="text-muted font-medium">{t('pools.linked_apps')}</span>
                           <span className="font-semibold text-ink">
-                            {t('pools.apps_count', { count: p.capykey_count || p.virtual_keys_count || 0 })}
+                            {tc('pools.apps_count', p.capykey_count || p.virtual_keys_count || 0)}
                           </span>
                         </div>
                       </div>
 
+                      {(() => {
+                        const terms = new Set(routes.map((x) => x.data_training || 'unknown'));
+                        const notes = [
+                          p.reasoning_policy && p.reasoning_policy !== 'inherit' ? t('pools.note_reasoning', { level: p.reasoning_policy }) : '',
+                          p.allow_cross_model_fallback ? t('pools.note_fallback') : '',
+                          terms.size > 1 ? t('pools.note_training') : '',
+                        ].filter(Boolean);
+                        return notes.length > 0 ? <p className="text-xs text-body max-w-prose">{notes.join(' ')}</p> : null;
+                      })()}
+
                       {/* Routes (Priority and Failover Sequence) */}
                       <div className="flex flex-col gap-2 mt-2">
                         <div className="flex justify-between items-center">
-                          <span className="text-xs font-bold uppercase tracking-wider text-muted">
+                          <span className="text-xs font-bold text-muted">
                             {t('pools.col_routes')}
                           </span>
                           <span className="text-xs text-muted">{t('pools.priority_hint')}</span>
@@ -2134,7 +2474,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                             {t('pools.no_routes')}
                           </div>
                         ) : (
-                          <div className="flex flex-col gap-2">
+                          <div className="flex flex-col divide-y divide-hairline border-t border-hairline">
                             {routes.map((route: any, index: number) => {
                               const isFirst = index === 0;
                               const isLast = index === routes.length - 1;
@@ -2146,41 +2486,43 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                               return (
                                 <div
                                   key={route.route_id || route.id || index}
-                                  className="p-3 bg-surface border border-hairline rounded-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs"
+                                  className="py-3 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs"
                                 >
                                   <div className="flex items-center gap-3">
-                                    <span className={`px-2 py-0.5 rounded-xs font-bold font-mono text-[11px] shrink-0 ${index === 0 ? 'bg-accent/15 text-accent border border-accent/30' : 'bg-sunken text-muted border border-hairline'}`}>
-                                      P{index}
+                                    <span className="w-5 shrink-0 text-sm font-semibold tabular-nums text-muted self-start">
+                                      {new Set(routes.slice(0, index + 1).map((x) => x.priority)).size}
                                     </span>
                                     <div>
                                       <div className="font-semibold text-ink flex items-center gap-2">
                                         <span>{route.upstream_key_name || route.upstream_key_id}</span>
-                                        <span className="ds-badge text-[10px]">{route.provider || 'provider'}</span>
+                                        <span className="text-xs font-normal text-muted">{route.provider}</span>
                                       </div>
-                                      <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] text-muted">
+                                      <div className="flex flex-wrap items-center gap-2 mt-0.5 text-xs text-muted">
                                         <span>
-                                          {t('pools.route_pattern')}: <code className="font-mono bg-sunken px-1 rounded-xs text-ink font-semibold">{route.model_pattern || '*'}</code>
+                                          {route.model_pattern && route.model_pattern !== '*' ? route.model_pattern : t('pools.route_all_models')}
+                                          {route.target_model && ` ${t('pools.route_calls')} ${route.target_model}`}
                                         </span>
-                                        <span>•</span>
+                                        <span aria-hidden>·</span>
                                         {routeLimit > 0 ? (
                                           <span className="flex items-center gap-1.5">
-                                            <span>{t('pools.route_tokens', { used: routeUsed.toLocaleString(), limit: routeLimit.toLocaleString() })}</span>
-                                            <span className={`ds-badge text-[9px] py-0 px-1 ${isRouteExhausted ? 'ds-badge--err' : 'ds-badge--ok'}`}>
-                                              {routePct}%
-                                            </span>
+                                            <span>{t('pools.route_tokens', { used: routeUsed.toLocaleString(lang), limit: routeLimit.toLocaleString(lang) })}</span>
+                                            <span className={isRouteExhausted ? 'text-err-text font-semibold' : ''}>({routePct}%)</span>
                                           </span>
                                         ) : (
                                           <span>{t('pools.route_unlimited')}</span>
                                         )}
                                         {route.reasoning_effort && route.reasoning_effort !== 'inherit' && (
                                           <>
-                                            <span>•</span>
-                                            <span className="ds-badge ds-badge--accent text-[9px] py-0 px-1 font-mono">
-                                              effort: {route.reasoning_effort}
-                                            </span>
+                                            <span aria-hidden>·</span>
+                                            <span>{t('pools.route_reasoning', { level: route.reasoning_effort })}</span>
                                           </>
                                         )}
                                       </div>
+                                      {!route.is_active ? (
+                                        <p className="mt-1 text-xs text-err-text">{t('pools.route_disabled')}</p>
+                                      ) : route.cooldown_until > Date.now() ? (
+                                        <p className="mt-1 text-xs text-warn-text" title={route.last_error || undefined}>{pausedText(route.cooldown_until, route.last_error)}</p>
+                                      ) : null}
                                       {routeLimit > 0 && (
                                         <div
                                           className={`ds-progress ${routePct >= 90 ? 'ds-progress--err' : routePct >= 70 ? 'ds-progress--warn' : 'ds-progress--ok'} h-1 mt-1 w-32`}
@@ -2196,42 +2538,38 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                                     {routeLimit > 0 && routeUsed > 0 && (
                                       <button
                                         type="button"
-                                        className="ds-btn ds-btn--ghost ds-btn--sm py-1 px-2 text-[11px] text-muted hover:text-ink"
+                                        className="ds-btn ds-btn--ghost ds-btn--sm py-1 px-2 text-xs text-muted hover:text-ink"
                                         onClick={() => handleResetRouteSpend(p.id, route.route_id)}
                                         title={t('pools.route_reset_spend')}
                                       >
-                                        <RefreshCw size={11} className="mr-1" />
                                         <span>{t('pools.route_reset_spend')}</span>
                                       </button>
                                     )}
                                     <button
                                       type="button"
-                                      className="ds-btn ds-btn--secondary ds-btn--sm py-1 px-2 text-xs flex items-center gap-1"
+                                      className="ds-btn ds-btn--ghost ds-btn--sm py-1 px-2 text-xs flex items-center gap-1"
                                       onClick={() => handleOpenEditRoute(p, route, index)}
                                       title={t('pools.edit_route')}
                                     >
-                                      <Pencil size={11} />
-                                      <span className="hidden sm:inline">{t('common.edit')}</span>
+                                      {t('common.edit')}
                                     </button>
                                     <button
                                       type="button"
-                                      className="ds-btn ds-btn--secondary ds-btn--sm py-1 px-2 text-xs flex items-center gap-1"
+                                      className="ds-btn ds-btn--ghost ds-btn--sm py-1 px-2 text-xs flex items-center gap-1"
                                       disabled={isFirst}
                                       onClick={() => handleMoveRoute(p, index, 'up')}
                                       title={t('pools.move_up')}
                                     >
-                                      <ArrowUp size={12} />
-                                      <span className="hidden sm:inline">{t('pools.move_up')}</span>
+                                      <ArrowUp size={14} aria-label={t('pools.move_up')} />
                                     </button>
                                     <button
                                       type="button"
-                                      className="ds-btn ds-btn--secondary ds-btn--sm py-1 px-2 text-xs flex items-center gap-1"
+                                      className="ds-btn ds-btn--ghost ds-btn--sm py-1 px-2 text-xs flex items-center gap-1"
                                       disabled={isLast}
                                       onClick={() => handleMoveRoute(p, index, 'down')}
                                       title={t('pools.move_down')}
                                     >
-                                      <ArrowDown size={12} />
-                                      <span className="hidden sm:inline">{t('pools.move_down')}</span>
+                                      <ArrowDown size={14} aria-label={t('pools.move_down')} />
                                     </button>
                                     <button
                                       type="button"
@@ -2239,7 +2577,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                                       onClick={() => handleRemoveRoute(p, index)}
                                       title={t('pools.remove_route')}
                                     >
-                                      <Trash2 size={13} />
+                                      <Trash2 size={14} aria-label={t('common.delete')} />
                                     </button>
                                   </div>
                                 </div>
@@ -2263,29 +2601,26 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
           <div className="flex flex-col gap-6 animate-in fade-in duration-150">
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
               <div>
-                <h2 className="text-lg font-bold text-ink">{t('providers.title')}</h2>
+                <h2 className="text-2xl font-bold tracking-tight text-ink">{t('providers.title')}</h2>
                 <p className="text-xs text-muted mt-0.5">
                   {t('providers.desc')}
                 </p>
               </div>
               <button
                 type="button"
-                className="ds-btn ds-btn--primary ds-btn--sm flex items-center gap-1.5"
+                className="ds-btn ds-btn--primary ds-btn--sm"
                 onClick={handleOpenAddKey}
               >
-                <Plus size={15} />
-                <span>{t('providers.add_key_btn')}</span>
+                {t('providers.add_key_btn')}
               </button>
             </div>
 
-            <div className="bg-surface border border-hairline rounded-sm shadow-xs overflow-hidden">
+            <div className="bg-surface border border-hairline rounded-sm overflow-hidden">
               <div className="ds-table-wrap">
                 <table className="ds-table">
                   <thead>
                     <tr>
                       <th>{t('providers.col_provider')}</th>
-                      <th>{t('providers.col_schema')}</th>
-                      <th>{t('providers.col_key')}</th>
                       <th>{t('providers.col_quota')}</th>
                       <th>{t('providers.col_status')}</th>
                       <th className="ds-table__num">{t('providers.col_actions')}</th>
@@ -2294,7 +2629,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   <tbody>
                     {keys.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="text-center py-12 text-muted text-xs">
+                        <td colSpan={4} className="text-center py-12 text-muted text-xs">
                           {t('providers.empty')}
                         </td>
                       </tr>
@@ -2321,24 +2656,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
 
                         return (
                           <tr key={k.id}>
-                            <td className="align-top">
+                            <td className="align-top min-w-[220px]">
                               <div className="flex items-center gap-2">
-                                <span className="font-semibold text-ink">{k.name}</span>
-                                <span className="ds-badge text-xs">{k.provider}</span>
-                                {k.is_free_tier ? <span className="ds-badge ds-badge--accent text-[10px]">Free tier</span> : null}
-                                {k.supported_schemas && Array.isArray(k.supported_schemas) && (
-                                  <div className="flex items-center gap-1">
-                                    {k.supported_schemas.includes('*') ? (
-                                      <span className="ds-badge text-[10px] bg-sunken text-muted">all schemas</span>
-                                    ) : (
-                                      k.supported_schemas.map((s: string) => (
-                                        <span key={s} className="ds-badge text-[10px] bg-sunken text-muted">
-                                          {s === 'chat_completions' ? 'chat' : s === 'responses' ? 'resp' : s === 'embeddings' ? 'embed' : s === 'decision' ? 'decision' : s}
-                                        </span>
-                                      ))
-                                    )}
-                                  </div>
-                                )}
+                                <span className="font-semibold text-ink truncate max-w-[240px]" title={k.name}>{k.name}</span>
+                                <span className="text-xs text-muted shrink-0">{k.provider}</span>
+                                {k.is_free_tier ? <span className="ds-badge ds-badge--accent text-xs shrink-0">{t('badge.free_tier')}</span> : null}
                               </div>
 
                               <div className="mt-1 flex items-center gap-2">
@@ -2348,13 +2670,27 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                                     className="text-xs text-accent hover:underline flex items-center gap-1 cursor-pointer"
                                     onClick={() => setExpandedModelsKeyId(isExpanded ? null : k.id)}
                                   >
-                                    <span>{t('providers.models_available', { count: models.length })}</span>
+                                    <span>{tc('providers.models_available', models.length)}</span>
                                     {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                                   </button>
                                 ) : (
                                   <span className="text-xs text-muted italic">{t('providers.no_models_synced')}</span>
                                 )}
                               </div>
+
+                              {isExpanded && Array.isArray(k.supported_schemas) && k.supported_schemas.length > 0 && (
+                                <div className="mt-2.5 flex items-center gap-1.5 flex-wrap text-xs text-muted">
+                                  <span>{t('providers.schemas_label')}:</span>
+                                  {k.supported_schemas.includes('*') ? (
+                                    <span>*</span>
+                                  ) : (
+                                    <span>{k.supported_schemas.join(', ')}</span>
+                                  )}
+                                </div>
+                              )}
+                              {isExpanded && k.custom_schema_config && (
+                                <pre className="mt-2 p-2 bg-sunken rounded-xs text-xs font-mono overflow-x-auto max-w-lg whitespace-pre-wrap break-all">{k.custom_schema_config}</pre>
+                              )}
 
                               {isExpanded && models.length > 0 && (
                                 <div className="mt-2.5 p-3 bg-sunken rounded-sm border border-hairline flex flex-wrap gap-1.5 max-w-lg">
@@ -2363,7 +2699,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                                       <span>{m}</span>
                                       <button
                                         type="button"
-                                        className="text-accent hover:opacity-80 font-bold text-[11px] cursor-pointer"
+                                        className="text-accent hover:opacity-80 font-bold text-xs cursor-pointer"
                                         title={t('providers.set_rate_for', { model: m })}
                                         onClick={() => handleOpenPricingForModel(m, k.provider, k.id)}
                                       >
@@ -2380,26 +2716,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                                 </div>
                               )}
                             </td>
-                            <td className="align-top text-xs">
-                              <span className="ds-badge text-xs font-mono">
-                                {k.api_schema || 'chat_completions'}
-                              </span>
-                              {k.custom_schema_config && (
-                                <details className="mt-1">
-                                  <summary className="text-[10px] text-muted cursor-pointer hover:text-ink">JSON schema</summary>
-                                  <pre className="mt-1 p-1.5 bg-sunken rounded-xs text-[10px] font-mono overflow-x-auto max-w-xs whitespace-pre-wrap break-all">{k.custom_schema_config}</pre>
-                                </details>
-                              )}
-                            </td>
-                            <td className="align-top text-xs font-mono text-muted">
-                              {k.masked_key || '••••••••••••'}
-                            </td>
                             <td className="align-top">
                               {limit > 0 ? (
                                 <div className="flex flex-col gap-1 w-44">
                                   <span className="text-xs font-medium text-ink">
                                     {type === 'tokens'
-                                      ? `${usedTokens.toLocaleString()} / ${limit.toLocaleString()} token ${cadenceLabel}`
+                                      ? `${usedTokens.toLocaleString(lang)} / ${limit.toLocaleString(lang)} token ${cadenceLabel}`
                                       : `$${usedUsd.toFixed(2)} / $${limit.toFixed(2)} USD ${cadenceLabel}`}
                                   </span>
                                   <div
@@ -2412,7 +2734,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                                     <button
                                       type="button"
                                       onClick={() => handleResetUpstreamDailyTokens(k.id)}
-                                      className="text-[11px] text-accent underline self-start cursor-pointer mt-0.5"
+                                      className="text-xs text-accent underline self-start cursor-pointer mt-0.5"
                                     >
                                       {t('providers.action_reset_tokens')}
                                     </button>
@@ -2426,47 +2748,51 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                               {isExhausted ? (
                                 <span className="ds-badge ds-badge--warn text-xs">{t('providers.status_daily_paused')}</span>
                               ) : k.in_cooldown ? (
-                                <div className="flex items-center gap-1.5">
-                                  <span className="ds-badge ds-badge--warn text-xs">
-                                    {t('providers.status_cooldown', { sec: Math.ceil((k.cooldown_until! - Date.now()) / 1000) })}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    className="ds-btn ds-btn--secondary ds-btn--sm text-xs py-0 h-6"
-                                    onClick={() => handleResetCooldown(k.id)}
-                                  >
+                                <div className="flex flex-col items-start gap-1 text-xs">
+                                  <span className="text-warn-text max-w-[320px]" title={k.last_error || undefined}>{pausedText(k.cooldown_until!, k.last_error)}</span>
+                                  <button type="button" className="text-accent font-medium hover:underline cursor-pointer" onClick={() => handleResetCooldown(k.id)}>
                                     {t('providers.action_reset_cooldown')}
                                   </button>
                                 </div>
                               ) : k.is_active ? (
-                                <span className="ds-badge ds-badge--ok text-xs">{t('providers.status_active')}</span>
+                                <span className="text-xs text-ink">{t('providers.health_active')}</span>
                               ) : (
-                                <span className="ds-badge ds-badge--err text-xs">{t('providers.status_error')}</span>
+                                <div className="flex flex-col gap-1 items-start">
+                                  <span
+                                    className="ds-badge ds-badge--err text-xs"
+                                    title={k.last_error ? t('providers.last_error', { msg: k.last_error }) : undefined}
+                                  >
+                                    {t('providers.health_error')}
+                                  </span>
+                                </div>
                               )}
+                              {k.last_error && !k.in_cooldown ? (
+                                <p className="text-xs text-muted mt-1 max-w-[320px]" title={k.last_error}>{reasonText(k.last_error)}</p>
+                              ) : null}
                             </td>
-                            <td className="ds-table__num align-top">
-                              <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                            <td className="ds-table__num align-top whitespace-nowrap">
+                              <div className="flex items-center justify-end gap-1.5 flex-nowrap">
                                 <button
                                   type="button"
-                                  className="ds-btn ds-btn--secondary ds-btn--sm text-xs flex items-center gap-1"
+                                  className="ds-btn ds-btn--ghost ds-btn--sm text-xs"
                                   onClick={() => handleOpenEditKey(k)}
                                   title={t('providers.action_edit')}
                                 >
-                                  <Pencil size={12} />
-                                  <span>{t('common.edit')}</span>
+                                  {t('common.edit')}
                                 </button>
                                 <button
                                   type="button"
-                                  className="ds-btn ds-btn--secondary ds-btn--sm text-xs flex items-center gap-1"
+                                  className="ds-btn ds-btn--ghost ds-btn--sm text-xs flex items-center gap-1"
                                   disabled={syncingKeyId === k.id}
                                   onClick={() => handleSyncModels(k.id)}
+                                  title={t('providers.action_sync')}
+                                  aria-label={t('providers.action_sync')}
                                 >
                                   <RefreshCw size={12} className={syncingKeyId === k.id ? 'animate-spin' : ''} />
-                                  <span>{t('providers.action_sync')}</span>
                                 </button>
                                 <button
                                   type="button"
-                                  className="ds-btn ds-btn--secondary ds-btn--sm text-xs"
+                                  className="ds-btn ds-btn--ghost ds-btn--sm text-xs"
                                   onClick={() => handleTestKey(k.id)}
                                 >
                                   {t('providers.action_test')}
@@ -2476,7 +2802,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                                   className="ds-btn ds-btn--ghost ds-btn--sm text-xs text-err-text"
                                   onClick={() => handleDeleteUpstreamKey(k.id)}
                                 >
-                                  <Trash2 size={13} />
+                                  <Trash2 size={14} aria-label={t('common.delete')} />
                                 </button>
                               </div>
                             </td>
@@ -2490,14 +2816,14 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
             </div>
 
             {/* Provider Reliability & Performance Leaderboard */}
-            <div className="p-5 bg-surface border border-hairline rounded-sm shadow-xs flex flex-col gap-4">
+            <div className="flex flex-col gap-3 pt-2">
               <div>
-                <h3 className="font-bold text-sm text-ink">{t('providers.reliability_title')}</h3>
+                <h3 className="font-semibold text-sm text-ink">{t('providers.reliability_title')}</h3>
                 <p className="text-xs text-muted mt-0.5">{t('providers.reliability_desc')}</p>
               </div>
 
               {(!stats?.provider_reliability || stats.provider_reliability.length === 0) ? (
-                <div className="text-xs text-muted py-5 text-center bg-sunken rounded-sm border border-hairline">
+                <div className="text-xs text-muted py-3">
                   {t('providers.no_reliability_data')}
                 </div>
               ) : (
@@ -2525,34 +2851,34 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                           <td className="font-semibold text-xs text-ink">
                             <div className="flex items-center gap-2">
                               {p.provider_logo_url && (
-                                <img src={p.provider_logo_url} alt="" className="w-4 h-4 object-contain shrink-0" />
+                                <img src={p.provider_logo_url} alt="" className="provider-logo w-4 h-4 object-contain shrink-0" />
                               )}
                               <span>{p.provider}</span>
                             </div>
                           </td>
                           <td>
-                            <span className={`ds-badge text-[10px] font-mono font-semibold ${p.success_rate_pct >= 99 ? 'ds-badge--ok' : p.success_rate_pct >= 90 ? 'ds-badge--warn' : 'ds-badge--err'}`}>
+                            <span className={`text-xs tabular-nums ${p.success_rate_pct >= 99 ? 'text-ink' : p.success_rate_pct >= 90 ? 'text-warn-text font-semibold' : 'text-err-text font-semibold'}`}>
                               {p.success_rate_pct}%
                             </span>
                           </td>
-                          <td className="ds-table__num text-xs font-mono font-medium">
+                          <td className="ds-table__num text-xs font-medium">
                             {p.tokens_per_sec > 0 ? `${p.tokens_per_sec} tok/s` : '—'}
                           </td>
-                          <td className="ds-table__num text-xs font-mono text-muted">
+                          <td className="ds-table__num text-xs text-muted">
                             {p.avg_ttft_ms > 0 ? `${p.avg_ttft_ms}ms` : '—'}
                           </td>
-                          <td className="ds-table__num text-xs font-mono">
+                          <td className="ds-table__num text-xs">
                             {p.avg_latency_ms}ms
                           </td>
-                          <td className="ds-table__num text-xs font-mono">
+                          <td className="ds-table__num text-xs">
                             {p.rate_limit_429_count > 0 ? (
-                              <span className="text-warn font-semibold">{p.rate_limit_429_count}</span>
+                              <span className="text-warn-text font-semibold">{p.rate_limit_429_count}</span>
                             ) : (
                               <span className="text-muted">0</span>
                             )}
                           </td>
-                          <td className="ds-table__num text-xs font-mono">
-                            {p.total_requests.toLocaleString()}
+                          <td className="ds-table__num text-xs">
+                            {p.total_requests.toLocaleString(lang)}
                           </td>
                         </tr>
                       ))}
@@ -2573,32 +2899,29 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
             <div className="flex flex-col gap-4">
               <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                 <div>
-                  <h2 className="text-lg font-bold text-ink">{t('pricing.title')}</h2>
+                  <h2 className="text-2xl font-bold tracking-tight text-ink">{t('pricing.title')}</h2>
                   <p className="text-xs text-muted mt-0.5">
                     {t('pricing.desc')}
                   </p>
                 </div>
                 <div className="flex items-center gap-2 self-stretch sm:self-auto">
                   <div className="relative flex-1 sm:w-72">
-                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted pointer-events-none" />
                     <input
                       type="text"
                       placeholder={t('pricing.search_placeholder')}
                       value={catalogSearch}
                       onChange={(e) => setCatalogSearch(e.target.value)}
-                      style={{ paddingLeft: '2.25rem' }}
                       className="ds-input text-xs w-full"
                     />
                   </div>
                   <button
                     type="button"
-                    className="ds-btn ds-btn--secondary ds-btn--sm flex items-center gap-1.5 text-xs whitespace-nowrap"
+                    className="ds-btn ds-btn--secondary ds-btn--sm text-xs whitespace-nowrap"
                     onClick={handleSyncModelsDev}
                     disabled={syncingModelsDev}
                     title={t('pricing.sync_models_dev')}
                   >
-                    <RefreshCw size={13} className={syncingModelsDev ? 'animate-spin text-accent' : ''} />
-                    <span>{syncingModelsDev ? t('pricing.syncing') : t('pricing.sync_models_dev')}</span>
+                    {syncingModelsDev ? t('pricing.syncing') : t('pricing.sync_models_dev')}
                   </button>
                   <button
                     type="button"
@@ -2606,12 +2929,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     onClick={() => loadData()}
                     title={t('pricing.refresh_tooltip')}
                   >
-                    <RefreshCw size={13} />
+                    {t('common.refresh')}
                   </button>
                 </div>
               </div>
 
-              <div className="bg-surface border border-hairline rounded-sm shadow-xs overflow-hidden">
+              <div className="bg-surface border border-hairline rounded-sm overflow-hidden">
                 <div className="ds-table-wrap">
                   <table className="ds-table">
                     <thead>
@@ -2620,7 +2943,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                         <th>{t('pricing.col_provider')}</th>
                         <th className="ds-table__num">{t('pricing.col_input')}</th>
                         <th className="ds-table__num">{t('pricing.col_output')}</th>
-                        <th className="ds-table__num">{t('pricing.col_actions')}</th>
+                        <th className="ds-table__num"></th>
                       </tr>
                     </thead>
                     <tbody>
@@ -2631,158 +2954,161 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                           </td>
                         </tr>
                       ) : (
-                        filteredCatalog.map((item) => (
-                          <React.Fragment key={item.model}>
-                            {item.providers.map((prov: any, provIdx: number) => {
-                              const testState = catalogTestingState[prov.key_id];
-                              return (
-                                <tr key={`${item.model}-${prov.key_id}`} className={provIdx > 0 ? 'border-t-0' : ''}>
-                                  {provIdx === 0 ? (
-                                    <td rowSpan={item.providers.length} className="align-top font-semibold text-xs text-ink bg-surface/50 border-r border-hairline min-w-[280px] w-80 p-4">
-                                      <div className="flex flex-col gap-2">
-                                        <div className="flex items-center gap-2 flex-wrap">
-                                          <button
-                                            type="button"
-                                            onClick={() => { setSelectedModelForDetails(item); setShowRawJson(false); }}
-                                            className="text-sm font-bold text-ink hover:text-accent cursor-pointer text-left transition-colors flex items-center gap-1.5 group"
-                                            title={t('pricing.model_sheet_link')}
-                                          >
-                                            <span>{item.metadata?.name || item.model}</span>
-                                            <Info size={13} className="text-muted group-hover:text-accent transition-colors" />
-                                          </button>
-                                          {item.metadata?.reasoning && (
-                                            <span className="ds-badge ds-badge--accent text-[9px] py-0 px-1.5">Reasoning</span>
+                        filteredCatalog.slice(0, catalogVisible).map((item) => {
+                          const priceOf = (pv: any) => (pv.is_free_tier ? 0 : (pv.prompt_price_per_1m || 0) + (pv.completion_price_per_1m || 0));
+                          const prices = item.providers.map(priceOf);
+                          const minPrice = Math.min(...prices);
+                          const hasSpread = item.providers.length > 1 && Math.max(...prices) > minPrice;
+                          const ctx = item.metadata?.limit?.context;
+                          const outLim = item.metadata?.limit?.output;
+                          return (
+                            <React.Fragment key={item.model}>
+                              {item.providers.map((prov: any, provIdx: number) => {
+                                const testState = catalogTestingState[prov.key_id];
+                                const isCheapest = hasSpread && priceOf(prov) === minPrice;
+                                const last = provIdx === item.providers.length - 1;
+                                const rowBorder = last ? '' : 'border-b-0';
+                                return (
+                                  <tr key={`${item.model}-${prov.key_id}`}>
+                                    {provIdx === 0 && (
+                                      <td rowSpan={item.providers.length} className="align-top w-[340px] max-w-[340px] border-r border-hairline">
+                                        <div className="flex flex-col gap-1.5 min-w-0">
+                                          <div className="flex items-center gap-2 flex-wrap">
+                                            <button
+                                              type="button"
+                                              onClick={() => { setSelectedModelForDetails(item); setShowRawJson(false); }}
+                                              className="text-sm font-semibold text-ink hover:text-accent cursor-pointer text-left transition-colors min-w-0"
+                                              title={t('pricing.model_sheet_link')}
+                                            >
+                                              {item.metadata?.name || item.model}
+                                            </button>
+                                            {item.metadata?.reasoning && (
+                                              <span className="ds-badge ds-badge--accent text-xs">{t('pricing.reasoning')}</span>
+                                            )}
+                                          </div>
+                                          <div className="text-xs text-muted break-all">
+                                            {item.model}
+                                            {item.aliases && item.aliases.length > 0 && (
+                                              <span title={t('pricing.alias_title')}> · alias: {item.aliases.join(', ')}</span>
+                                            )}
+                                          </div>
+                                          {item.metadata?.description && (
+                                            <p className="text-xs text-muted line-clamp-2 font-normal leading-relaxed">
+                                              {item.metadata.description}
+                                            </p>
                                           )}
+                                          {(ctx || outLim || item.metadata?.modalities?.input?.length) ? (
+                                            <div className="text-xs text-muted font-normal">
+                                              {[
+                                                ctx ? (ctx >= 1_000_000 ? `${(ctx / 1_000_000).toFixed(1).replace('.0', '')}M ctx` : `${Math.round(ctx / 1000)}k ctx`) : null,
+                                                outLim ? `${Math.round(outLim / 1000)}k out` : null,
+                                                ...((item.metadata?.modalities?.input || []).filter((m: string) => m !== 'text').map((m: string) => (m === 'image' ? 'vision' : m))),
+                                              ].filter(Boolean).join(' · ')}
+                                            </div>
+                                          ) : null}
+                                          <div className="flex items-center gap-3 text-xs">
+                                            <button
+                                              type="button"
+                                              onClick={() => { setSelectedModelForDetails(item); setShowRawJson(false); }}
+                                              className="text-muted hover:text-ink hover:underline cursor-pointer font-medium"
+                                            >
+                                              {t('pricing.model_sheet_link')}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleOpenModelStats(item.model)}
+                                              className="text-muted hover:text-ink hover:underline cursor-pointer font-medium"
+                                            >
+                                              {t('pricing.model_stats_link')}
+                                            </button>
+                                          </div>
                                         </div>
-                                        <div className="flex items-center gap-1.5 flex-wrap">
-                                          <span className="text-[11px] font-mono text-muted">{item.model}</span>
-                                          {item.aliases && item.aliases.length > 0 && item.aliases.map((al: string) => (
-                                            <span key={al} className="text-[10px] font-mono text-muted border border-hairline px-1 rounded-xs bg-sunken" title="Alias compatibile">
-                                              alias: {al}
-                                            </span>
-                                          ))}
-                                        </div>
-                                        {item.metadata?.description && (
-                                          <p className="text-[11px] text-muted line-clamp-2 font-normal leading-relaxed">
-                                            {item.metadata.description}
-                                          </p>
+                                      </td>
+                                    )}
+
+                                    <td className={`align-middle ${rowBorder}`.trim()}>
+                                      <div className="flex items-center gap-2.5 min-w-0">
+                                        {prov.provider_logo_url && (
+                                          <img
+                                            src={prov.provider_logo_url}
+                                            alt={prov.provider}
+                                            className="provider-logo w-4 h-4 object-contain shrink-0"
+                                            loading="lazy"
+                                            onError={(e) => { (e.currentTarget as HTMLElement).style.display = 'none'; }}
+                                          />
                                         )}
-                                        {/* Modalities & Context Limits */}
-                                        <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
-                                          {item.metadata?.limit?.context && (
-                                            <span className="text-[10px] font-mono bg-sunken text-muted px-1.5 py-0.5 rounded-xs border border-hairline font-normal" title={t('pricing.context_window')}>
-                                              {item.metadata.limit.context >= 1_000_000
-                                                ? `${(item.metadata.limit.context / 1_000_000).toFixed(1).replace('.0', '')}M ctx`
-                                                : `${Math.round(item.metadata.limit.context / 1000)}k ctx`}
+                                        <div className="flex items-center gap-x-2 gap-y-0.5 flex-wrap min-w-0 text-xs">
+                                          <span className="font-medium text-ink">{prov.key_name}</span>
+                                          <span className="text-muted">{prov.provider}</span>
+                                          {prov.upstream_model && prov.upstream_model !== item.model && (
+                                            <span className="text-muted" title={t('pricing.upstream_id_title')}>
+                                              {prov.upstream_model}
                                             </span>
                                           )}
-                                          {item.metadata?.limit?.output && (
-                                            <span className="text-[10px] font-mono bg-sunken text-muted px-1.5 py-0.5 rounded-xs border border-hairline font-normal" title={t('pricing.max_output')}>
-                                              {Math.round(item.metadata.limit.output / 1000)}k out
-                                            </span>
+                                          {prov.is_free_tier && (
+                                            <span className="ds-badge ds-badge--accent text-xs">{t('badge.free_tier')}</span>
                                           )}
-                                          {item.metadata?.modalities?.input?.map((m: string) => (
-                                            <span key={m} className="text-[10px] uppercase font-semibold bg-sunken text-muted px-1.5 py-0.5 rounded-xs border border-hairline">
-                                              {m === 'image' ? 'vision' : m}
-                                            </span>
-                                          ))}
-                                        </div>
-                                        <div className="flex items-center gap-2 mt-2 pt-1 border-t border-hairline/60 flex-wrap">
-                                          <span className="text-[11px] text-muted">
-                                            {t('pricing.available_on_providers', { count: item.providers_count })}
-                                          </span>
-                                          <span className="text-muted/40">•</span>
-                                          <button
-                                            type="button"
-                                            onClick={() => { setSelectedModelForDetails(item); setShowRawJson(false); }}
-                                            className="text-[11px] text-muted hover:text-ink hover:underline flex items-center gap-1 cursor-pointer font-medium"
-                                          >
-                                            <Info size={11} className="text-accent" />
-                                            <span>{t('pricing.model_sheet_link')}</span>
-                                          </button>
-                                          <span className="text-muted/40">•</span>
-                                          <button
-                                            type="button"
-                                            onClick={() => handleOpenModelStats(item.model)}
-                                            className="text-[11px] text-muted hover:text-ink hover:underline flex items-center gap-1 cursor-pointer font-medium"
-                                          >
-                                            <BarChart3 size={11} />
-                                            <span>{t('pricing.model_stats_link')}</span>
-                                          </button>
                                         </div>
                                       </div>
                                     </td>
-                                  ) : null}
 
-                                  <td className="align-middle">
-                                    <div className="flex items-center gap-2.5">
-                                      {prov.provider_logo_url && (
-                                        <img
-                                          src={prov.provider_logo_url}
-                                          alt={prov.provider}
-                                          className="w-4 h-4 object-contain shrink-0"
-                                          loading="lazy"
-                                          onError={(e) => { (e.currentTarget as HTMLElement).style.display = 'none'; }}
-                                        />
-                                      )}
-                                      <div className="flex items-center gap-2 flex-wrap">
-                                        <span className="font-semibold text-xs text-ink">{prov.key_name}</span>
-                                        <span className="ds-badge text-[10px]">{prov.provider}</span>
-                                        {prov.upstream_model && prov.upstream_model !== item.model && (
-                                          <span className="text-[10px] font-mono text-muted bg-sunken px-1 rounded-xs border border-hairline" title="Identificativo upstream inoltrato">
-                                            {prov.upstream_model}
+                                    <td className={`ds-table__num align-middle text-xs tabular-nums ${isCheapest ? 'font-semibold text-ink' : 'text-ink'}`}>
+                                      {prov.is_free_tier ? '$0.00' : `$${prov.prompt_price_per_1m.toFixed(2)}`}
+                                    </td>
+                                    <td className={`ds-table__num align-middle text-xs tabular-nums ${isCheapest ? 'font-semibold text-ink' : 'text-ink'}`}>
+                                      {prov.is_free_tier ? '$0.00' : `$${prov.completion_price_per_1m.toFixed(2)}`}
+                                    </td>
+
+                                    <td className="ds-table__num align-middle">
+                                      <div className="flex items-center justify-end gap-1.5 whitespace-nowrap">
+                                        {testState?.msg && (
+                                          <span className={`text-xs font-semibold mr-1.5 ${testState.ok ? 'text-ok-text' : 'text-err-text'}`}>
+                                            {testState.msg}
                                           </span>
                                         )}
-                                        {prov.is_free_tier && (
-                                          <span className="ds-badge ds-badge--accent text-[10px]">Free tier</span>
-                                        )}
+                                        <button
+                                          type="button"
+                                          className="ds-btn ds-btn--secondary ds-btn--sm text-xs"
+                                          disabled={testState?.loading}
+                                          onClick={() => handleTestCatalogProvider(prov.key_id)}
+                                        >
+                                          <span>{t('pricing.btn_test')}</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="ds-btn ds-btn--ghost ds-btn--sm text-xs text-accent"
+                                          onClick={() => handleOpenPricingForModel(item.model, prov.provider, prov.key_id)}
+                                        >
+                                          {t('pricing.btn_rate')}
+                                        </button>
                                       </div>
-                                    </div>
-                                  </td>
-
-                                  <td className="ds-table__num align-middle text-xs">
-                                    {prov.is_free_tier ? '$0.00' : `$${prov.prompt_price_per_1m.toFixed(2)}`}
-                                  </td>
-
-                                  <td className="ds-table__num align-middle text-xs">
-                                    {prov.is_free_tier ? '$0.00' : `$${prov.completion_price_per_1m.toFixed(2)}`}
-                                  </td>
-
-                                  <td className="ds-table__num align-middle">
-                                    <div className="flex items-center justify-end gap-1.5">
-                                      {testState?.msg && (
-                                        <span className={`text-[11px] font-semibold mr-1.5 ${testState.ok ? 'text-ok-text' : 'text-err-text'}`}>
-                                          {testState.msg}
-                                        </span>
-                                      )}
-                                      <button
-                                        type="button"
-                                        className="ds-btn ds-btn--secondary ds-btn--sm text-xs py-0.5"
-                                        disabled={testState?.loading}
-                                        onClick={() => handleTestCatalogProvider(prov.key_id)}
-                                      >
-                                        <Zap size={11} className={testState?.loading ? 'animate-spin' : 'text-accent'} />
-                                        <span>{t('pricing.btn_test')}</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="ds-btn ds-btn--ghost ds-btn--sm text-xs py-0.5 text-accent"
-                                        onClick={() => handleOpenPricingForModel(item.model, prov.provider, prov.key_id)}
-                                      >
-                                        Tariffa
-                                      </button>
-                                    </div>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </React.Fragment>
-                        ))
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </React.Fragment>
+                          );
+                        })
                       )}
                     </tbody>
                   </table>
                 </div>
               </div>
+
+              {filteredCatalog.length > 0 && (
+                <div className="flex items-center justify-between gap-3 flex-wrap text-xs text-muted">
+                  <span>{t('pricing.showing', { shown: Math.min(catalogVisible, filteredCatalog.length), total: filteredCatalog.length })}</span>
+                  {catalogVisible < filteredCatalog.length && (
+                    <button
+                      type="button"
+                      className="ds-btn ds-btn--secondary ds-btn--sm text-xs"
+                      onClick={() => setCatalogVisible(catalogVisible + CATALOG_PAGE_SIZE)}
+                    >
+                      {t('pricing.show_more', { count: Math.min(CATALOG_PAGE_SIZE, filteredCatalog.length - catalogVisible) })}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Part 2: Regole Tariffarie Personalizzate */}
@@ -2796,7 +3122,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                 </div>
                 <button
                   type="button"
-                  className="ds-btn ds-btn--primary ds-btn--sm flex items-center gap-1.5"
+                  className="ds-btn ds-btn--primary ds-btn--sm"
                   onClick={() => {
                     setEditingPricingId(null);
                     setPricingModalError(null);
@@ -2811,17 +3137,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     setShowAddPricingModal(true);
                   }}
                 >
-                  <Plus size={15} />
-                  <span>{t('pricing.add_btn')}</span>
+                  {t('pricing.add_btn')}
                 </button>
               </div>
 
-              <div className="p-4 bg-surface border border-hairline rounded-sm flex items-start gap-3 text-xs text-muted leading-relaxed">
-                <HelpCircle size={16} className="text-accent shrink-0 mt-0.5" />
-                <div>{t('pricing.notice')}</div>
-              </div>
+              <p className="text-xs text-muted leading-relaxed">{t('pricing.notice')}</p>
 
-              <div className="bg-surface border border-hairline rounded-sm shadow-xs overflow-hidden">
+              <div className="bg-surface border border-hairline rounded-sm overflow-hidden">
                 <div className="ds-table-wrap">
                   <table className="ds-table">
                     <thead>
@@ -2846,7 +3168,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                           <tr key={r.id}>
                             <td className="font-semibold text-xs text-ink">{r.model}</td>
                             <td>
-                              {r.provider ? <span className="ds-badge text-xs">{r.provider}</span> : <span className="text-xs text-muted">{t('modal.pricing.all_providers')}</span>}
+                              {r.provider ? <span className="text-xs">{r.provider}</span> : <span className="text-xs text-muted">{t('modal.pricing.all_providers')}</span>}
                             </td>
                             <td className="text-xs text-muted">
                               {r.capy_key_name || r.upstream_key_name || t('pricing.global')}
@@ -2889,7 +3211,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
           <div className="flex flex-col gap-6 animate-in fade-in duration-150">
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
               <div>
-                <h2 className="text-lg font-bold text-ink">{t('logs.title')}</h2>
+                <h2 className="text-2xl font-bold tracking-tight text-ink">{t('logs.title')}</h2>
                 <p className="text-xs text-muted mt-0.5">
                   {t('logs.desc')}
                 </p>
@@ -2908,22 +3230,81 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                 <button
                   type="button"
                   className="ds-btn ds-btn--secondary ds-btn--sm flex items-center gap-1"
-                  onClick={() => loadData()}
+                  onClick={() => { loadData(); loadLogs().catch(() => {}); }}
                 >
-                  <RefreshCw size={13} />
                   <span>{t('common.refresh')}</span>
                 </button>
               </div>
             </div>
 
-            <div className="bg-surface border border-hairline rounded-sm shadow-xs overflow-hidden">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                className="ds-input text-xs" style={{ width: 'auto' }}
+                aria-label={t('logs.filter_app')}
+                value={logFilter.app}
+                onChange={(e) => setLogFilter({ ...logFilter, app: e.target.value })}
+              >
+                <option value="">{t('logs.filter_app_all')}</option>
+                {capyKeys.map((k) => (
+                  <option key={k.id} value={k.id}>{k.name}</option>
+                ))}
+              </select>
+              <select
+                className="ds-input text-xs" style={{ width: 'auto', maxWidth: 220 }}
+                aria-label={t('logs.filter_model')}
+                value={logFilter.model}
+                onChange={(e) => setLogFilter({ ...logFilter, model: e.target.value })}
+              >
+                <option value="">{t('logs.filter_model_all')}</option>
+                {logModels.map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
+              <select
+                className="ds-input text-xs" style={{ width: 'auto' }}
+                aria-label={t('logs.filter_status')}
+                value={logFilter.status}
+                onChange={(e) => setLogFilter({ ...logFilter, status: e.target.value })}
+              >
+                <option value="">{t('logs.filter_status_all')}</option>
+                <option value="success">{t('logs.filter_status_ok')}</option>
+                <option value="client_error">{t('logs.filter_status_client')}</option>
+                <option value="rate_limited">{t('logs.filter_status_429')}</option>
+                <option value="server_error">{t('logs.filter_status_server')}</option>
+              </select>
+              {(logFilter.app || logFilter.model || logFilter.status) && (
+                <button
+                  type="button"
+                  className="text-xs text-accent font-medium hover:underline cursor-pointer"
+                  onClick={() => setLogFilter({ app: '', model: '', status: '' })}
+                >
+                  {t('logs.filter_reset')}
+                </button>
+              )}
+              <div className="flex items-center gap-2 ml-auto text-xs text-muted">
+                <span className="tabular-nums">
+                  {t('logs.page_range', {
+                    from: logTotal === 0 ? 0 : (logPage * LOG_PAGE_SIZE + 1).toLocaleString(lang),
+                    to: (logPage * LOG_PAGE_SIZE + logs.length).toLocaleString(lang),
+                    total: logTotal.toLocaleString(lang),
+                  })}
+                </span>
+                <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={logPage === 0} onClick={() => setLogPage(logPage - 1)}>
+                  {t('logs.page_newer')}
+                </button>
+                <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={(logPage + 1) * LOG_PAGE_SIZE >= logTotal} onClick={() => setLogPage(logPage + 1)}>
+                  {t('logs.page_older')}
+                </button>
+              </div>
+            </div>
+
+            <div className="bg-surface border border-hairline rounded-sm overflow-hidden">
               <div className="ds-table-wrap">
                 <table className="ds-table">
                   <thead>
                     <tr>
                       <th>{t('logs.col_time')}</th>
                       <th>{t('logs.col_app')}</th>
-                      <th>{t('modal.provider.provider_label')}</th>
                       <th>{t('logs.col_model')}</th>
                       <th className="ds-table__num">{t('logs.col_tokens')}</th>
                       <th className="ds-table__num">{t('logs.col_latency')}</th>
@@ -2934,8 +3315,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   <tbody>
                     {logs.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="text-center py-12 text-muted text-xs">
-                          Nessuna richiesta registrata finora.
+                        <td colSpan={7} className="text-center py-12 text-muted text-xs">
+                          {logFilter.app || logFilter.model || logFilter.status ? t('logs.empty_filtered') : t('logs.empty_none')}
                         </td>
                       </tr>
                     ) : (
@@ -2951,58 +3332,54 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                             key={l.id}
                             onClick={() => setSelectedLogForDetail(l)}
                             className="cursor-pointer hover:bg-sunken/80 transition-colors group border-b border-hairline"
-                            title="Visualizza dettaglio chiamata"
+                            title={t('logs.row_tooltip')}
                           >
-                            <td className="text-xs text-muted whitespace-nowrap font-mono">
-                              {new Date(l.created_at).toLocaleTimeString()}
+                            <td className="text-xs text-muted whitespace-nowrap tabular-nums">
+                              {new Date(l.created_at).toLocaleString(lang, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })}
                             </td>
                             <td className="font-semibold text-xs text-ink">
-                              {l.virtual_key_name || 'Admin'}
+                              {l.virtual_key_name || t('app.admin')}
                             </td>
                             <td className="text-xs text-ink">
-                              <div className="flex items-center gap-1.5">
-                                <Server size={12} className="text-muted shrink-0" />
-                                <span className="font-medium">{l.provider}</span>
+                              <div className="font-medium group-hover:text-accent transition-colors">{l.model}</div>
+                              <div className="text-xs text-muted">{l.provider}</div>
+                              {l.status_code >= 400 && l.error_message ? (
+                                <div
+                                  className="text-xs text-err-text mt-0.5 truncate max-w-[260px]"
+                                  title={l.error_message}
+                                >
+                                  {l.error_message}
+                                </div>
+                              ) : null}
+                            </td>
+                            <td className="ds-table__num text-xs tabular-nums">
+                              <div className="font-medium">{totalTok.toLocaleString(lang)}</div>
+                              <div className="text-xs text-muted">
+                                {promptTok.toLocaleString(lang)} in / {complTok.toLocaleString(lang)} out
                               </div>
                             </td>
-                            <td className="text-xs text-ink">
-                              <span className="font-mono text-xs font-medium group-hover:text-accent transition-colors">{l.model}</span>
+                            <td className="ds-table__num text-xs tabular-nums">
+                              <div>{l.latency_ms}ms</div>
+                              {l.ttft_ms ? <div className="text-xs text-muted">{l.ttft_ms}ms TTFT</div> : null}
                             </td>
-                            <td className="ds-table__num text-xs">
-                              <span className="font-mono font-medium">{totalTok.toLocaleString()}</span>
-                              <span className="text-[11px] text-muted ml-1 font-mono">
-                                ({promptTok.toLocaleString()} in / {complTok.toLocaleString()} out)
-                              </span>
-                            </td>
-                            <td className="ds-table__num text-xs font-mono">
-                              {l.latency_ms}ms
-                              {l.ttft_ms ? <span className="text-muted text-[10px]"> ({l.ttft_ms}ms TTFT)</span> : null}
-                            </td>
-                            <td className="ds-table__num text-xs font-mono font-medium text-ink">
+                            <td className="ds-table__num text-xs tabular-nums font-medium text-ink">
                               {isFree ? (
-                                <span className="text-muted">
-                                  $0.00000
-                                  <span className="text-[10px] bg-sunken px-1 py-0.5 rounded border border-hairline ml-1 font-sans text-muted" title={t('logs.detail_cost_explanation_free')}>
-                                    Free
-                                  </span>
-                                </span>
+                                <>
+                                  <div className="text-muted">$0.00</div>
+                                  <div className="text-xs text-muted font-normal" title={t('logs.detail_cost_explanation_free')}>{t('badge.free')}</div>
+                                </>
                               ) : (
                                 `$${(l.cost_usd || 0).toFixed(5)}`
                               )}
                             </td>
                             <td>
-                              <div className="flex items-center justify-between gap-1">
-                                {l.status_code >= 200 && l.status_code < 300 ? (
-                                  <span className="ds-badge ds-badge--ok text-xs font-mono">{l.status_code}</span>
-                                ) : l.status_code === 429 ? (
-                                  <span className="ds-badge ds-badge--warn text-xs font-mono">429</span>
-                                ) : (
-                                  <span className="ds-badge ds-badge--err text-xs font-mono">{l.status_code || 'ERR'}</span>
-                                )}
-                                <span className="text-muted text-[10px] opacity-0 group-hover:opacity-100 transition-opacity">
-                                  →
-                                </span>
-                              </div>
+                              {l.status_code >= 200 && l.status_code < 300 ? (
+                                <span className="text-xs text-muted tabular-nums">{l.status_code}</span>
+                              ) : l.status_code === 429 ? (
+                                <span className="ds-badge ds-badge--warn text-xs">429</span>
+                              ) : (
+                                <span className="ds-badge ds-badge--err text-xs">{l.status_code || 'ERR'}</span>
+                              )}
                             </td>
                           </tr>
                         );
@@ -3036,90 +3413,87 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
             className="fixed inset-0 bg-scrim flex items-center justify-center p-4 z-50 animate-in fade-in duration-150"
             onClick={(e) => { if (e.target === e.currentTarget) setSelectedLogForDetail(null); }}
           >
-            <div className="ds-card shadow-float w-full max-w-4xl flex flex-col gap-5 p-6 border border-hairline max-h-[90vh] overflow-y-auto">
+            <div className="ds-card shadow-float w-full max-w-4xl flex flex-col gap-5 p-6 border border-hairline max-h-[90vh] overflow-y-auto [&>*]:shrink-0">
               {/* Header */}
-              <div className="flex justify-between items-start border-b border-hairline pb-4">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className={`ds-badge text-xs font-semibold font-mono ${l.status_code >= 200 && l.status_code < 300 ? 'ds-badge--ok' : l.status_code === 429 ? 'ds-badge--warn' : 'ds-badge--err'}`}>
+              <div className="flex justify-between items-start gap-4">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <h3 className="text-xl font-bold tracking-tight text-ink">{t('logs.detail_title')}</h3>
+                    <span className={`ds-badge text-xs font-semibold ${l.status_code >= 200 && l.status_code < 300 ? 'ds-badge--ok' : l.status_code === 429 ? 'ds-badge--warn' : 'ds-badge--err'}`}>
                       HTTP {l.status_code}
                     </span>
-                    <h3 className="text-lg font-bold text-ink">{t('logs.detail_title')}</h3>
                   </div>
-                  <p className="text-xs text-muted mt-0.5">{t('logs.detail_subtitle')}</p>
+                  <p className="text-xs text-muted mt-1">
+                    {new Date(l.created_at).toLocaleString(lang)} · {l.virtual_key_name || t('app.admin')}
+                  </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => setSelectedLogForDetail(null)}
-                  className="text-muted hover:text-ink font-bold p-1 cursor-pointer"
+                  className="text-muted hover:text-ink p-1 cursor-pointer"
+                  aria-label="Close"
                 >
                   <X size={18} />
                 </button>
               </div>
 
-              {/* Error Message if present on log */}
               {l.error_message && (
-                <div className="p-3 bg-err/10 border border-err/30 rounded-sm text-xs text-err font-mono">
-                  <strong>Error:</strong> {l.error_message}
+                <div className="ds-alert ds-alert--err text-sm break-words">
+                  {l.error_message}
                 </div>
               )}
 
-              {/* Overview Details List */}
-              <div className="bg-sunken border border-hairline rounded-sm p-4 flex flex-col gap-2 text-xs">
-                <div className="flex justify-between items-center py-1 border-b border-hairline/60">
-                  <span className="text-muted">{t('logs.col_time')}</span>
-                  <span className="font-mono text-ink">{new Date(l.created_at).toLocaleString()}</span>
-                </div>
-                <div className="flex justify-between items-center py-1 border-b border-hairline/60">
-                  <span className="text-muted">{t('logs.col_app')}</span>
-                  <span className="font-semibold text-ink">{l.virtual_key_name || 'Admin'}</span>
-                </div>
-                <div className="flex justify-between items-center py-1 border-b border-hairline/60">
-                  <span className="text-muted">{t('modal.provider.provider_label')}</span>
-                  <span className="font-medium text-ink">{l.provider} {l.upstream_key_name ? `(${l.upstream_key_name})` : ''}</span>
-                </div>
-                <div className="flex justify-between items-center py-1 border-b border-hairline/60">
-                  <span className="text-muted">{t('logs.col_model')}</span>
-                  <span className="font-mono font-medium text-ink">
-                    {l.model}
-                    {meta?.target_model && meta.target_model !== l.model ? ` → ${meta.target_model}` : ''}
-                  </span>
-                </div>
-                <div className="flex justify-between items-center py-1 border-b border-hairline/60">
-                  <span className="text-muted">{t('logs.col_tokens')}</span>
-                  <span className="font-mono text-ink">
-                    {totalTok.toLocaleString()} ({promptTok.toLocaleString()} in / {complTok.toLocaleString()} out{meta?.reasoning_tokens ? `, ${meta.reasoning_tokens.toLocaleString()} reasoning` : ''})
-                  </span>
-                </div>
-                <div className="flex justify-between items-center py-1 border-b border-hairline/60">
-                  <span className="text-muted">{t('logs.col_latency')}</span>
-                  <span className="font-mono text-ink">{l.latency_ms}ms {l.ttft_ms ? `(${l.ttft_ms}ms TTFT)` : ''}</span>
-                </div>
-                <div className="flex justify-between items-center py-1">
-                  <span className="text-muted">{t('logs.col_cost')}</span>
-                  <span className="font-mono text-ink font-semibold">
-                    {isFree ? '$0.00000 (Free)' : `$${(l.cost_usd || 0).toFixed(5)}`}
-                  </span>
-                </div>
+              {/* Summary strip */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-px bg-hairline border border-hairline rounded-sm overflow-hidden">
+                {[
+                  { label: t('logs.col_tokens'), value: totalTok.toLocaleString(lang), sub: `${promptTok.toLocaleString(lang)} in / ${complTok.toLocaleString(lang)} out` },
+                  { label: t('logs.col_latency'), value: `${l.latency_ms}ms`, sub: l.ttft_ms ? `${l.ttft_ms}ms TTFT` : '' },
+                  { label: t('logs.col_cost'), value: isFree ? '$0.00' : `$${(l.cost_usd || 0).toFixed(5)}`, sub: isFree ? t('badge.free') : '' },
+                  { label: t('logs.col_status'), value: String(l.status_code || 'ERR'), sub: meta?.reasoning_tokens ? `${meta.reasoning_tokens.toLocaleString(lang)} reasoning` : '' },
+                ].map((c) => (
+                  <div key={c.label} className="bg-surface p-4 flex flex-col gap-1">
+                    <span className="text-xs text-muted">{c.label}</span>
+                    <span className="text-xl font-bold tabular-nums text-ink">{c.value}</span>
+                    <span className="text-xs text-muted min-h-4">{c.sub}</span>
+                  </div>
+                ))}
               </div>
 
+              {/* Route details */}
+              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-3 text-sm">
+                <div>
+                  <dt className="text-xs text-muted">{t('logs.detail_app')}</dt>
+                  <dd className="font-medium text-ink">{l.virtual_key_name || t('app.admin')}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted">{t('modal.provider.provider_label')}</dt>
+                  <dd className="font-medium text-ink">{l.provider}{l.upstream_key_name ? ` (${l.upstream_key_name})` : ''}</dd>
+                </div>
+                <div className="sm:col-span-2">
+                  <dt className="text-xs text-muted">{t('logs.detail_model')}</dt>
+                  <dd className="font-medium text-ink break-all">
+                    {l.model}
+                    {meta?.target_model && meta.target_model !== l.model ? ` → ${meta.target_model}` : ''}
+                  </dd>
+                </div>
+              </dl>
+
               {/* Request Parameters Section */}
+              {meta?.transformations?.length > 0 && (
               <div className="flex flex-col gap-2">
                 <div className="flex items-center justify-between">
-                  <h4 className="text-xs uppercase tracking-wider font-semibold text-muted">
+                  <h4 className="text-xs font-semibold text-muted">
                     {t('logs.detail_params_title')}
                   </h4>
                 </div>
 
                 {meta && meta.transformations && meta.transformations.length > 0 && (
                   <div className="p-3 bg-sunken rounded-sm border border-hairline flex flex-col gap-1.5">
-                    <span className="text-xs font-semibold text-ink flex items-center gap-1.5">
-                      <Sliders size={13} className="text-muted" /> {t('logs.detail_transformations')}:
-                    </span>
+                    <span className="text-xs font-semibold text-ink">{t('logs.detail_transformations')}</span>
                     <ul className="flex flex-col gap-1 text-xs text-ink/90 pl-1">
                       {meta.transformations.map((tr: string, idx: number) => (
                         <li key={idx} className="flex items-start gap-2">
-                          <span className="text-muted font-mono">•</span>
+                          <span className="text-muted">•</span>
                           <span>{tr}</span>
                         </li>
                       ))}
@@ -3127,6 +3501,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   </div>
                 )}
               </div>
+              )}
 
               {/* Parameters Comparison Table */}
               {allParamKeys.length > 0 && (
@@ -3134,13 +3509,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   <div className="bg-sunken border border-hairline rounded-sm overflow-hidden text-xs">
                     <table className="w-full text-left border-collapse">
                       <thead>
-                        <tr className="border-b border-hairline bg-surface/50 text-[11px] text-muted font-semibold">
+                        <tr className="border-b border-hairline bg-surface/50 text-xs text-muted font-semibold">
                           <th className="p-2.5">{t('logs.detail_param_name')}</th>
                           <th className="p-2.5">{t('logs.detail_param_client')}</th>
                           <th className="p-2.5">{t('logs.detail_param_upstream')}</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-hairline font-mono text-[11px]">
+                      <tbody className="divide-y divide-hairline text-xs">
                         {allParamKeys.map((key) => {
                           const clientVal = origParams[key];
                           const upVal = adaptParams[key];
@@ -3161,7 +3536,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                               </td>
                               <td className="p-2.5">
                                 {isRemoved ? (
-                                  <span className="text-err font-sans font-medium flex items-center gap-1">
+                                  <span className="text-err-text font-sans font-medium flex items-center gap-1">
                                     {t('logs.detail_param_stripped')}
                                   </span>
                                 ) : upVal !== undefined ? (
@@ -3184,20 +3559,17 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
               {/* Failover History if present */}
               {meta?.failover_history && meta.failover_history.length > 0 && (
                 <div className="flex flex-col gap-2">
-                  <h4 className="text-xs uppercase tracking-wider font-semibold text-err">
+                  <h4 className="text-xs font-semibold text-err-text">
                     {t('logs.detail_failover_section')}
                   </h4>
                   <div className="p-3 bg-err/5 border border-err/20 rounded-sm flex flex-col gap-2 text-xs">
                     {meta.failover_history.map((f: any, idx: number) => (
                       <div key={idx} className="flex items-center justify-between text-xs border-b border-err/10 pb-1.5 last:border-b-0 last:pb-0">
                         <div className="flex items-center gap-2">
-                          <span className="ds-badge ds-badge--warn text-[10px] font-mono">
-                            #{idx + 1}
-                          </span>
                           <span className="font-semibold text-ink">{f.provider} / {f.model}</span>
                         </div>
-                        <div className="text-err font-mono text-[11px]">
-                          HTTP {f.status} {f.error ? `(${f.error})` : ''}
+                        <div className="text-err-text text-xs">
+                          HTTP {f.status_code}{f.reason ? `: ${f.reason}` : ''}
                         </div>
                       </div>
                     ))}
@@ -3206,95 +3578,39 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
               )}
 
               {/* Output Preview if available */}
-              {meta?.output_preview && (
+              {(l.has_response || meta?.output_preview) && (
                 <div className="flex flex-col gap-2">
-                  <h4 className="text-xs uppercase tracking-wider font-semibold text-muted">
-                    {t('logs.detail_output_title')}
-                  </h4>
-                  <div className="p-3.5 bg-sunken rounded-sm border border-hairline font-mono text-xs text-ink max-h-48 overflow-y-auto whitespace-pre-wrap leading-relaxed select-text">
-                    {meta.output_preview}
-                  </div>
+                  <h4 className="text-sm font-semibold text-ink">{t('logs.detail_output_title')}</h4>
+                  {savedResponse?.error ? (
+                    <p className="text-xs text-err-text">{savedResponse.error}</p>
+                  ) : (
+                    <div className="p-3.5 bg-sunken rounded-sm text-sm text-ink max-h-96 overflow-y-auto whitespace-pre-wrap break-words leading-relaxed select-text">
+                      {l.has_response ? savedResponse?.text ?? t('common.loading') : meta.output_preview}
+                    </div>
+                  )}
                 </div>
               )}
 
-              {/* Vertically Stacked Raw JSON Payloads */}
-              <div className="flex flex-col gap-4">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-xs uppercase tracking-wider font-semibold text-muted">
-                    Payload grezzi (JSON)
-                  </h4>
+              {/* The record as stored: CapyLLM keeps no message contents, so it shows no request body */}
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-3">
+                  <h4 className="text-sm font-semibold text-ink">{t('logs.detail_record_title')}</h4>
                   <button
                     type="button"
+                    className="ds-btn ds-btn--secondary ds-btn--sm"
                     onClick={() => {
-                      try {
-                        const fullData = {
-                          ...l,
-                          adaptation_meta: meta,
-                        };
-                        navigator.clipboard.writeText(JSON.stringify(fullData, null, 2));
-                        setCopiedLogJson(true);
-                        setTimeout(() => setCopiedLogJson(false), 2000);
-                      } catch {}
+                      navigator.clipboard.writeText(JSON.stringify({ ...l, adaptation_meta: meta }, null, 2)).catch(() => {});
+                      setCopiedLogJson(true);
+                      setTimeout(() => setCopiedLogJson(false), 2000);
                     }}
-                    className="ds-btn ds-btn--secondary ds-btn--sm flex items-center gap-1.5 py-1 px-2.5 text-xs cursor-pointer"
                   >
-                    {copiedLogJson ? (
-                      <>
-                        <Check size={12} className="text-ok" />
-                        <span className="text-ok font-medium">{t('logs.detail_copied')}</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy size={12} />
-                        <span>{t('logs.detail_copy_json')}</span>
-                      </>
-                    )}
+                    {copiedLogJson ? t('logs.detail_copied') : t('logs.detail_copy_json')}
                   </button>
                 </div>
-
-                {/* 1. Request sent to CapyLLM (Client) */}
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-xs font-semibold text-muted">
-                    {t('logs.detail_json_client')}
-                  </span>
-                  <pre className="p-3 bg-sunken rounded-sm border border-hairline font-mono text-[11px] text-ink overflow-x-auto max-h-52 leading-relaxed select-text">
-                    {JSON.stringify({
-                      model: l.model,
-                      messages: meta?.original_params?.messages || [{ role: 'user', content: '...' }],
-                      ...(meta?.original_params || {}),
-                    }, null, 2)}
-                  </pre>
-                </div>
-
-                {/* 2. Response received from provider (Upstream) - Stacked vertically */}
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-xs font-semibold text-muted">
-                    {t('logs.detail_json_upstream')}
-                  </span>
-                  <pre className="p-3 bg-sunken rounded-sm border border-hairline font-mono text-[11px] text-ink overflow-x-auto max-h-52 leading-relaxed select-text">
-                    {JSON.stringify(
-                      l.status_code >= 400
-                        ? {
-                            error: {
-                              message: l.error_message || 'Upstream error',
-                              status: l.status_code,
-                            },
-                          }
-                        : {
-                            model: meta?.target_model || l.model,
-                            provider: l.provider,
-                            ...(meta?.output_preview ? { output: meta.output_preview } : {}),
-                            usage: {
-                              prompt_tokens: promptTok,
-                              completion_tokens: complTok,
-                              total_tokens: totalTok,
-                            },
-                          },
-                      null,
-                      2
-                    )}
-                  </pre>
-                </div>
+                <p className="text-xs text-muted">{t('logs.detail_record_note')}</p>
+                <pre className="p-3 bg-sunken rounded-sm border border-hairline font-mono text-xs text-ink overflow-x-auto max-h-64 select-text">
+                  {JSON.stringify({ ...l, adaptation_meta: meta }, null, 2)}
+                </pre>
               </div>
 
               {/* Footer */}
@@ -3324,7 +3640,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                 <div>
                   <div className="flex items-center gap-2">
                     <h3 className="text-lg font-bold text-ink">CapyLLM</h3>
-                    <span className="ds-badge ds-badge--accent text-xs">v1.0.0</span>
+                    {(systemInfo?.version || updateStatus?.current_version) && (
+                      <span className="ds-badge ds-badge--accent text-xs">v{systemInfo?.version || updateStatus?.current_version}</span>
+                    )}
                   </div>
                   <p className="text-xs text-muted">{t('about.subtitle')}</p>
                 </div>
@@ -3339,6 +3657,37 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
             </div>
 
             <div className="p-4 bg-sunken rounded-sm border border-hairline flex flex-col gap-2.5 text-xs leading-relaxed">
+              <div>
+                <span className="font-semibold text-ink">{t('about.version_label')}:</span>
+                <span className="ml-1.5 text-ink">{systemInfo?.version || updateStatus?.current_version || '-'}</span>
+                {systemInfo?.schema_version != null && (
+                  <span className="ml-1.5 text-muted">({t('about.schema_label', { version: systemInfo.schema_version })})</span>
+                )}
+                {updateStatus && (
+                  <p className="mt-1">
+                    {!updateStatus.enabled ? (
+                      <span className="text-muted">{t('update.disabled')}</span>
+                    ) : updateStatus.update_available ? (
+                      <>
+                        <span className="font-semibold text-accent">{t('update.available', { version: updateStatus.latest_version || '' })}</span>
+                        {updateStatus.release_url && (
+                          <a href={updateStatus.release_url} target="_blank" rel="noopener noreferrer" className="ml-2 text-accent hover:underline">
+                            {t('update.release_notes')}
+                          </a>
+                        )}
+                      </>
+                    ) : updateStatus.checked_at == null ? (
+                      <span className="text-muted">{t('update.not_checked')}</span>
+                    ) : updateStatus.error && !updateStatus.latest_version ? (
+                      <span className="text-muted">{t('update.check_failed')}</span>
+                    ) : (
+                      <span className="text-muted">
+                        {t('update.up_to_date')}, {t('update.checked_at', { date: new Date(updateStatus.checked_at).toLocaleString(lang === 'it' ? 'it-IT' : 'en-GB') })}
+                      </span>
+                    )}
+                  </p>
+                )}
+              </div>
               <div>
                 <span className="font-semibold text-ink">{t('about.author_label')}:</span>
                 <span className="ml-1.5 text-ink">{t('about.author_name')}</span>
@@ -3393,40 +3742,36 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
             </div>
 
             {/* Tabs inside Settings */}
-            <div className="flex items-center gap-2 border-b border-hairline pb-2 overflow-x-auto">
+            <div className="flex items-center gap-2 border-b border-hairline pb-2 flex-wrap">
               <button
                 type="button"
-                className={`px-3 py-1.5 text-xs font-semibold rounded-sm transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${settingsTab === 'telegram' ? 'bg-accent text-white' : 'bg-surface text-muted hover:text-ink'}`}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-sm transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${settingsTab === 'telegram' ? 'bg-accent text-accent-on' : 'text-muted hover:text-ink'}`}
                 onClick={() => setSettingsTab('telegram')}
               >
-                <Bell size={13} />
                 <span>{t('settings.tab_telegram')}</span>
               </button>
               <button
                 type="button"
-                className={`px-3 py-1.5 text-xs font-semibold rounded-sm transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${settingsTab === 'reset' ? 'bg-accent text-white' : 'bg-surface text-muted hover:text-ink'}`}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-sm transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${settingsTab === 'reset' ? 'bg-accent text-accent-on' : 'text-muted hover:text-ink'}`}
                 onClick={() => {
                   setSettingsTab('reset');
                   loadSystemSettings();
                 }}
               >
-                <Clock size={13} />
                 <span>{t('settings.tab_reset_limits')}</span>
               </button>
               <button
                 type="button"
-                className={`px-3 py-1.5 text-xs font-semibold rounded-sm transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${settingsTab === 'security' ? 'bg-accent text-white' : 'bg-surface text-muted hover:text-ink'}`}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-sm transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${settingsTab === 'security' ? 'bg-accent text-accent-on' : 'text-muted hover:text-ink'}`}
                 onClick={() => setSettingsTab('security')}
               >
-                <Shield size={13} />
                 <span>{t('settings.tab_security')}</span>
               </button>
               <button
                 type="button"
-                className={`px-3 py-1.5 text-xs font-semibold rounded-sm transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${settingsTab === 'database' ? 'bg-accent text-white' : 'bg-surface text-muted hover:text-ink'}`}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-sm transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${settingsTab === 'database' ? 'bg-accent text-accent-on' : 'text-muted hover:text-ink'}`}
                 onClick={() => setSettingsTab('database')}
               >
-                <Database size={13} />
                 <span>{t('settings.tab_database')}</span>
               </button>
             </div>
@@ -3463,7 +3808,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     onChange={(e) => setTelegramForm({ ...telegramForm, bot_token: e.target.value })}
                     className="ds-input text-xs"
                   />
-                  <span className="text-[11px] text-muted">{t('settings.telegram_bot_hint')}</span>
+                  <span className="text-xs text-muted">{t('settings.telegram_bot_hint')}</span>
                 </div>
 
                 <div className="ds-field">
@@ -3512,14 +3857,14 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
 
                 <div className="p-3 bg-sunken rounded-sm border border-hairline flex items-center justify-between">
                   <div>
-                    <div className="text-[11px] text-muted font-medium uppercase tracking-wider">{t('settings.server_time_label')}</div>
-                    <div className="font-mono text-lg font-bold text-ink mt-0.5">
-                      {systemSettings?.server_time_formatted || (systemSettings?.server_time ? new Date(systemSettings.server_time).toLocaleTimeString([], { hour12: false }) : '--:--:--')}
+                    <div className="text-xs text-muted font-medium ">{t('settings.server_time_label')}</div>
+                    <div className=" text-lg font-bold text-ink mt-0.5">
+                      {systemSettings?.server_time_formatted || (systemSettings?.server_time ? new Date(systemSettings.server_time).toLocaleTimeString(lang, { hour12: false }) : '--:--:--')}
                     </div>
                   </div>
                   <div className="text-right">
-                    <div className="text-[11px] text-muted font-medium uppercase tracking-wider">{t('settings.server_timezone_label')}</div>
-                    <div className="ds-badge text-xs font-mono font-medium mt-1">
+                    <div className="text-xs text-muted font-medium ">{t('settings.server_timezone_label')}</div>
+                    <div className="ds-badge text-xs font-medium mt-1">
                       {systemSettings?.server_timezone || 'UTC'}
                       {systemSettings?.server_timezone_offset !== undefined ? ` (UTC${systemSettings.server_timezone_offset >= 0 ? '+' : ''}${systemSettings.server_timezone_offset})` : ''}
                     </div>
@@ -3551,7 +3896,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                       );
                     })}
                   </select>
-                  <span className="text-[11px] text-muted leading-relaxed">
+                  <span className="text-xs text-muted leading-relaxed">
                     {t('settings.reset_hour_desc')}
                   </span>
                 </div>
@@ -3597,8 +3942,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
             {/* Tab: Database */}
             {settingsTab === 'database' && (
               <div className="flex flex-col gap-4 text-xs">
-                <div className="p-3.5 bg-sunken rounded-sm border border-hairline flex justify-between items-center">
-                  <div>
+                <div className="p-3.5 bg-sunken rounded-sm border border-hairline flex flex-wrap gap-3 items-center">
+                  <div className="basis-full">
                     <div className="font-semibold text-ink text-sm">{t('settings.db_backup_title')}</div>
                     <div className="text-muted text-xs">{t('settings.db_backup_desc')}</div>
                   </div>
@@ -3607,9 +3952,23 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     download
                     className="ds-btn ds-btn--secondary ds-btn--sm flex items-center gap-1.5"
                   >
-                    <Download size={14} className="text-accent" />
                     <span>{t('settings.db_backup_action')}</span>
                   </a>
+                  <label className="ds-btn ds-btn--secondary ds-btn--sm cursor-pointer">
+                    {restoring ? t('settings.restore_running') : t('settings.restore_action')}
+                    <input
+                      type="file"
+                      accept=".db,.sqlite"
+                      className="sr-only"
+                      disabled={restoring}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) handleRestore(file);
+                      }}
+                    />
+                  </label>
+                  {restoreError && <p className="basis-full text-err-text" role="alert">{restoreError}</p>}
                 </div>
 
                 <div className="p-3.5 bg-sunken rounded-sm border border-hairline flex flex-col gap-2">
@@ -3674,6 +4033,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                       onChange={(e) => {
                         setProviderSearchTerm(e.target.value);
                         setIsProviderDropdownOpen(true);
+                        // Until a provider is picked there is none: a key must never go to the previous one
+                        setNewKey({ ...newKey, provider: '', base_url: editingKeyId ? newKey.base_url : '' });
                       }}
                       onFocus={() => setIsProviderDropdownOpen(true)}
                       className="ds-input text-xs"
@@ -3681,7 +4042,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     {isProviderDropdownOpen && (
                       <div className="absolute left-0 right-0 top-full mt-1 bg-surface border border-hairline rounded-sm shadow-float max-h-56 overflow-y-auto z-50">
                         {filteredProviders.length === 0 ? (
-                          <div className="p-2.5 text-xs text-muted">Nessun fornitore trovato</div>
+                          <div className="p-2.5 text-xs text-muted">{t('modal.provider.none_found')}</div>
                         ) : (
                           filteredProviders.map((p: any) => (
                             <div
@@ -3695,10 +4056,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                             >
                               <div className="flex items-center gap-2">
                                 <span className="font-semibold text-ink">{p.name}</span>
-                                <span className="text-[10px] font-mono text-muted">({p.id})</span>
+                                <span className="text-xs text-muted">({p.id})</span>
                               </div>
                               {p.is_preset && (
-                                <span className="text-[10px] text-accent font-medium">Curato</span>
+                                <span className="text-xs text-accent font-medium">Curato</span>
                               )}
                             </div>
                           ))
@@ -3710,7 +4071,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
 
                 <div className="ds-field">
                   <label className="ds-label">
-                    {t('modal.provider.key_label')} {editingKeyId && <span className="text-[10px] text-muted font-normal lowercase">{t('modal.provider.key_edit_hint')}</span>}
+                    {t('modal.provider.key_label')} {editingKeyId && <span className="text-xs text-muted font-normal lowercase">{t('modal.provider.key_edit_hint')}</span>}
                   </label>
                   <input
                     type="password"
@@ -3718,7 +4079,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     placeholder={editingKeyId ? '••••••••••••••••' : t('modal.provider.key_placeholder')}
                     value={newKey.api_key}
                     onChange={(e) => setNewKey({ ...newKey, api_key: e.target.value })}
-                    className="ds-input text-xs font-mono"
+                    className="ds-input text-xs"
                   />
                 </div>
               </div>
@@ -3766,7 +4127,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     placeholder="https://api.openai.com/v1"
                     value={newKey.base_url}
                     onChange={(e) => setNewKey({ ...newKey, base_url: e.target.value })}
-                    className="ds-input text-xs font-mono"
+                    className="ds-input text-xs"
                   />
                 </div>
 
@@ -3782,6 +4143,21 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     {t('modal.provider.free_tier')}
                   </label>
                 </div>
+              </div>
+
+              <div className="ds-field">
+                <label className="ds-label" htmlFor="key_data_training">{t('modal.provider.training_label')}</label>
+                <select
+                  id="key_data_training"
+                  value={newKey.data_training}
+                  onChange={(e) => setNewKey({ ...newKey, data_training: e.target.value as 'yes' | 'no' | 'unknown' })}
+                  className="ds-input text-xs"
+                >
+                  <option value="unknown">{t('training.unknown')}</option>
+                  <option value="no">{t('training.no')}</option>
+                  <option value="yes">{t('training.yes')}</option>
+                </select>
+                <span className="text-xs text-muted">{t('modal.provider.training_hint')}</span>
               </div>
 
               {/* Advanced Schema options toggle */}
@@ -3810,6 +4186,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                         {t('modal.provider.all_schemas')}
                       </button>
                     </div>
+                    {!editingKeyId && <p className="text-xs text-muted mb-1.5">{t('modal.provider.schemas_auto')}</p>}
                     <div className="p-2 bg-surface rounded-sm border border-hairline flex flex-wrap gap-1.5">
                       <button
                         type="button"
@@ -3857,9 +4234,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                         placeholder={t('modal.provider.custom_schema_placeholder')}
                         value={newKey.custom_schema_config}
                         onChange={(e) => setNewKey({ ...newKey, custom_schema_config: e.target.value })}
-                        className="ds-input text-xs font-mono"
+                        className="ds-input text-xs"
                       />
-                      <span className="text-[11px] text-muted mt-1 block">
+                      <span className="text-xs text-muted mt-1 block">
                         {t('modal.provider.custom_schema_hint')}
                       </span>
                     </div>
@@ -3901,7 +4278,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
             <div className="flex justify-between items-start border-b border-hairline pb-4">
               <div>
                 <h3 className="text-base font-bold text-ink">
-                  {t('providers.modal_stats_title')}: <span className="font-mono text-accent">{selectedProviderForStats}</span>
+                  {t('providers.modal_stats_title')}: <span className=" text-accent">{selectedProviderForStats}</span>
                 </h3>
                 <p className="text-xs text-muted mt-0.5">
                   {t('providers.modal_stats_models_title')}
@@ -3917,9 +4294,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
             </div>
 
             {loadingProviderStats ? (
-              <div className="py-12 text-center text-xs text-muted">Caricamento statistiche...</div>
+              <div className="py-12 text-center text-xs text-muted">{t('providers.stats_loading')}</div>
             ) : !providerStatsDetail || !providerStatsDetail.models || providerStatsDetail.models.length === 0 ? (
-              <div className="py-12 text-center text-xs text-muted">Nessuna chiamata registrata per questo fornitore.</div>
+              <div className="py-12 text-center text-xs text-muted">{t('providers.stats_empty')}</div>
             ) : (
               <div className="flex flex-col gap-4">
                 <div className="ds-table-wrap">
@@ -3937,12 +4314,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     <tbody>
                       {providerStatsDetail.models.map((m: any) => (
                         <tr key={m.model}>
-                          <td className="font-mono text-xs font-medium text-ink">{m.model}</td>
-                          <td className="ds-table__num font-mono text-xs">{m.requests.toLocaleString()}</td>
-                          <td className="ds-table__num font-mono text-xs">{m.total_tokens.toLocaleString()}</td>
-                          <td className="ds-table__num font-mono text-xs">{m.avg_latency_ms}ms</td>
-                          <td className="ds-table__num font-mono text-xs">{m.tokens_per_sec > 0 ? `${m.tokens_per_sec} tok/s` : '—'}</td>
-                          <td className="ds-table__num font-mono text-xs">${(m.cost_usd || 0).toFixed(4)}</td>
+                          <td className=" text-xs font-medium text-ink">{m.model}</td>
+                          <td className="ds-table__num text-xs">{m.requests.toLocaleString(lang)}</td>
+                          <td className="ds-table__num text-xs">{m.total_tokens.toLocaleString(lang)}</td>
+                          <td className="ds-table__num text-xs">{m.avg_latency_ms}ms</td>
+                          <td className="ds-table__num text-xs">{m.tokens_per_sec > 0 ? `${m.tokens_per_sec} tok/s` : '—'}</td>
+                          <td className="ds-table__num text-xs">${(m.cost_usd || 0).toFixed(4)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -4183,7 +4560,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     </div>
 
                     <div className="ds-field">
-                      <label className="ds-label">{t('modal.capykey.metadata_label')}</label>
                       <label className="flex items-center gap-2 cursor-pointer mt-1">
                         <input
                           type="checkbox"
@@ -4195,9 +4571,22 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                           {t('modal.capykey.metadata_toggle')}
                         </span>
                       </label>
-                      <p className="text-[11px] text-muted mt-1 leading-relaxed">
+                      <p className="text-xs text-muted mt-1 leading-relaxed">
                         {t('modal.capykey.metadata_desc')}
                       </p>
+                    </div>
+
+                    <div className="ds-field">
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={newCapyKey.save_responses}
+                          onChange={(e) => setNewCapyKey({ ...newCapyKey, save_responses: e.target.checked })}
+                          className="w-4 h-4 accent-accent cursor-pointer"
+                        />
+                        <span className="text-xs font-medium text-ink">{t('modal.capykey.save_toggle')}</span>
+                      </label>
+                      <p className="text-xs text-muted mt-1 leading-relaxed">{t('modal.capykey.save_desc')}</p>
                     </div>
                   </div>
                 )}
@@ -4222,7 +4611,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
 
       {/* Modal: Display Created Key Token (Shown ONLY ONCE) */}
       {createdCapyKeySecret && (
-        <div className="fixed inset-0 bg-scrim flex items-center justify-center p-4 z-50 animate-in fade-in duration-150" onClick={(e) => { if (e.target === e.currentTarget) setCreatedCapyKeySecret(null); }}>
+        <div className="fixed inset-0 bg-scrim flex items-center justify-center p-4 z-50 animate-in fade-in duration-150" >
           <div className="ds-card shadow-float w-full max-w-lg flex flex-col gap-4 border border-hairline max-h-[90vh] overflow-y-auto">
             <div className="flex justify-between items-center">
               <div className="flex items-center gap-2">
@@ -4248,7 +4637,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
               </button>
             </div>
 
-            <div className="p-3 bg-canvas rounded-sm border border-hairline text-xs font-mono text-body">
+            <div className="p-3 bg-canvas rounded-sm border border-hairline text-xs text-body">
               curl http://localhost:3000/v1/chat/completions \<br />
               &nbsp;&nbsp;-H &quot;Authorization: Bearer {createdCapyKeySecret}&quot; \<br />
               &nbsp;&nbsp;-H &quot;Content-Type: application/json&quot; \<br />
@@ -4297,7 +4686,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   placeholder={t('modal.pool.id_placeholder')}
                   value={newPool.id}
                   onChange={(e) => setNewPool({ ...newPool, id: e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, '-') })}
-                  className={`ds-input text-xs font-mono ${editingPoolId ? 'opacity-60 cursor-not-allowed bg-sunken' : ''}`}
+                  className={`ds-input text-xs ${editingPoolId ? 'opacity-60 cursor-not-allowed bg-sunken' : ''}`}
                 />
               </div>
 
@@ -4342,7 +4731,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
               <div className="ds-field">
                 <div className="flex justify-between items-center">
                   <label className="ds-label">{t('modal.pool.reasoning_label')}</label>
-                  <span className="text-[10px] text-muted">models.dev</span>
+                  <span className="text-xs text-muted">models.dev</span>
                 </div>
                 <select
                   value={newPool.reasoning_policy || 'inherit'}
@@ -4355,10 +4744,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   <option value="high">{t('modal.pool.reasoning_high')}</option>
                   <option value="none">{t('modal.pool.reasoning_none')}</option>
                 </select>
-                <span className="text-[11px] text-muted">{t('modal.pool.reasoning_hint')}</span>
+                <span className="text-xs text-muted">{t('modal.pool.reasoning_hint')}</span>
+                {newPool.reasoning_policy && newPool.reasoning_policy !== 'inherit' && <p className="text-xs text-warn-text" role="status">{t('warning.reasoning')}</p>}
               </div>
 
-              <div className="p-3 bg-sunken border border-hairline rounded-sm flex items-start gap-2.5">
+              <div className="flex items-start gap-2.5">
                 <input
                   type="checkbox"
                   id="pool-resilience-checkbox"
@@ -4368,9 +4758,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                 />
                 <label htmlFor="pool-resilience-checkbox" className="text-xs text-ink cursor-pointer select-none">
                   <span className="font-semibold block">{t('modal.pool.resilience_label')}</span>
-                  <span className="text-muted text-[11px] block mt-0.5">{t('modal.pool.resilience_desc')}</span>
+                  <span className="text-muted text-xs block mt-0.5">{t('modal.pool.resilience_desc')}</span>
                 </label>
               </div>
+              {newPool.allow_cross_model_fallback === 1 && <p className="text-xs text-warn-text" role="status">{t('warning.fallback')}</p>}
 
               <div className="flex justify-end gap-2 mt-2 pt-2 border-t border-hairline">
                 <button
@@ -4424,10 +4815,20 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                 >
                   {keys.map((k) => (
                     <option key={k.id} value={k.id}>
-                      {k.name} ({k.provider}) {k.is_free_tier ? '• Free' : ''}
+                      {k.name} ({k.provider}) {k.is_free_tier ? `• ${t('badge.free')}` : ''}
                     </option>
                   ))}
                 </select>
+                {(() => {
+                  const terms = new Set((targetPoolForRoute?.routes || [])
+                    .filter((_: any, idx: number) => idx !== editingRouteIndex)
+                    .map((x: any) => x.data_training || 'unknown'));
+                  const chosen: string = (keys.find((k) => k.id === newRouteKeyId) as any)?.data_training || 'unknown';
+                  const differs = terms.size > 0 && (terms.size > 1 || !terms.has(chosen));
+                  return differs ? (
+                    <p className="text-xs text-warn-text" role="status">{t('warning.training', { terms: t(`training.${chosen}`).toLowerCase() })}</p>
+                  ) : null;
+                })()}
               </div>
 
               <div className="ds-field">
@@ -4438,7 +4839,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   placeholder={t('modal.route.model_placeholder')}
                   value={newRoutePattern}
                   onChange={(e) => setNewRoutePattern(e.target.value)}
-                  className="ds-input text-xs font-mono"
+                  className="ds-input text-xs"
                 />
 
                 {/* Validation Status Indicator */}
@@ -4456,7 +4857,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
 
                   if (unverified.length === 0 && parts.length > 0) {
                     return (
-                      <div className="flex items-center gap-1.5 text-[11px] text-ok-text bg-ok-wash px-2 py-1 rounded-sm border border-ok-line mt-1">
+                      <div className="flex items-center gap-1.5 text-xs text-ok-text bg-ok-wash px-2 py-1 rounded-sm border border-ok-line mt-1">
                         <Check size={12} className="shrink-0" />
                         <span>{t('modal.route.validation_verified')}</span>
                       </div>
@@ -4464,7 +4865,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   }
                   if (unverified.length > 0) {
                     return (
-                      <div className="flex items-center gap-1.5 text-[11px] text-warn-text bg-warn-wash px-2 py-1 rounded-sm border border-warn-line mt-1">
+                      <div className="flex items-center gap-1.5 text-xs text-warn-text bg-warn-wash px-2 py-1 rounded-sm border border-warn-line mt-1">
                         <AlertTriangle size={12} className="shrink-0" />
                         <span>{t('modal.route.validation_warning')} ({unverified.join(', ')})</span>
                       </div>
@@ -4483,7 +4884,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
 
                   return (
                     <div className="flex flex-col gap-1 mt-1.5">
-                      <span className="text-[11px] text-muted font-medium">{t('modal.route.suggestions_label')}</span>
+                      <span className="text-xs text-muted font-medium">{t('modal.route.suggestions_label')}</span>
                       <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto p-1.5 bg-sunken rounded-sm border border-hairline">
                         <button
                           type="button"
@@ -4526,7 +4927,20 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   );
                 })()}
 
-                <span className="text-[11px] text-muted">{t('modal.route.model_hint')}</span>
+                <span className="text-xs text-muted">{t('modal.route.model_hint')}</span>
+              </div>
+
+              <div className="ds-field">
+                <label className="ds-label">{t('modal.route.target_label')}</label>
+                <input
+                  type="text"
+                  placeholder={t('modal.route.target_placeholder')}
+                  value={newRouteTargetModel}
+                  onChange={(e) => setNewRouteTargetModel(e.target.value)}
+                  pattern="[^*?]*"
+                  className="ds-input text-xs"
+                />
+                <span className="text-xs text-muted">{t('modal.route.target_hint')}</span>
               </div>
 
               <div className="ds-field">
@@ -4552,12 +4966,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   <option value="inherit">
                     {t('modal.route.reasoning_inherit')} ({targetPoolForRoute?.reasoning_policy || 'inherit'})
                   </option>
-                  <option value="low">low (~2K tokens / light)</option>
-                  <option value="medium">medium (~8K tokens / balanced)</option>
-                  <option value="high">high / max (~32K tokens / deep)</option>
-                  <option value="none">none / fast (0 tokens / disabled)</option>
+                  <option value="low">{t('modal.pool.reasoning_low')}</option>
+                  <option value="medium">{t('modal.pool.reasoning_medium')}</option>
+                  <option value="high">{t('modal.pool.reasoning_high')}</option>
+                  <option value="none">{t('modal.pool.reasoning_none')}</option>
                 </select>
-                <span className="text-[11px] text-muted">{t('modal.route.reasoning_hint')}</span>
+                <span className="text-xs text-muted">{t('modal.route.reasoning_hint')}</span>
+                {newRouteReasoningEffort !== 'inherit' && <p className="text-xs text-warn-text" role="status">{t('warning.reasoning')}</p>}
               </div>
 
               <div className="flex justify-end gap-2 mt-2 pt-2 border-t border-hairline">
@@ -4691,31 +5106,25 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   <h3 className="text-xl font-bold text-ink">
                     {selectedModelForDetails.metadata?.name || selectedModelForDetails.model}
                   </h3>
-                  {selectedModelForDetails.metadata?.reasoning ? (
-                    <span className="ds-badge ds-badge--accent text-xs font-semibold px-2 py-0.5">Reasoning Model</span>
-                  ) : (
-                    <span className="ds-badge ds-badge--neutral text-xs px-2 py-0.5">Standard Chat</span>
-                  )}
-                  <span className="ds-badge bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 text-xs px-2 py-0.5 flex items-center gap-1 font-medium">
-                    <Sparkles size={11} />
-                    <span>{t('pricing.sheet_badge_live')}</span>
-                  </span>
                 </div>
                 <div className="flex items-center gap-3 mt-1.5 flex-wrap">
-                  <code className="text-xs font-mono text-muted bg-sunken px-2 py-0.5 rounded-xs border border-hairline">
-                    {selectedModelForDetails.model}
-                  </code>
+                  {selectedModelForDetails.metadata?.name && selectedModelForDetails.metadata.name !== selectedModelForDetails.model && (
+                    <span className="text-xs text-muted select-all">{selectedModelForDetails.model}</span>
+                  )}
                   {selectedModelForDetails.metadata?.family && (
                     <span className="text-xs text-muted">
-                      {t('pricing.sheet_family')}: <strong className="text-ink font-semibold uppercase">{selectedModelForDetails.metadata.family}</strong>
+                      {t('pricing.sheet_family')}: <strong className="text-ink font-semibold ">{selectedModelForDetails.metadata.family}</strong>
                     </span>
                   )}
                   {selectedModelForDetails.metadata?.canonicalModelId && selectedModelForDetails.metadata.canonicalModelId !== selectedModelForDetails.model && (
-                    <span className="text-xs text-muted font-mono">
+                    <span className="text-xs text-muted">
                       {t('pricing.sheet_canonical_id')}: {selectedModelForDetails.metadata.canonicalModelId}
                     </span>
                   )}
                 </div>
+                <p className="text-xs text-muted mt-2">
+                  {selectedModelForDetails.metadata?.known ? t('pricing.sheet_source') : t('pricing.sheet_unknown')}
+                </p>
                 {selectedModelForDetails.metadata?.description && (
                   <p className="text-xs text-muted mt-2 max-w-2xl leading-relaxed">
                     {selectedModelForDetails.metadata.description}
@@ -4731,122 +5140,41 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
               </button>
             </div>
 
-            {/* Section 1: Reasoning & Dialetti */}
-            <div className="p-4 bg-surface rounded-sm border border-hairline flex flex-col gap-3">
-              <div className="flex items-center justify-between">
-                <h4 className="text-xs font-bold text-ink uppercase tracking-wider flex items-center gap-1.5">
-                  <Zap size={14} className="text-accent" />
-                  <span>{t('pricing.sheet_sec_capabilities')}</span>
-                </h4>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-1">
-                {/* Reasoning Effort options */}
-                <div className="p-3 bg-sunken rounded-sm border border-hairline flex flex-col gap-1.5">
-                  <span className="text-[11px] font-semibold text-ink">{t('pricing.sheet_reasoning_effort_values')}</span>
-                  {selectedModelForDetails.metadata?.reasoning_options && selectedModelForDetails.metadata.reasoning_options.length > 0 ? (
-                    <div className="flex flex-col gap-2">
-                      {selectedModelForDetails.metadata.reasoning_options.map((opt: any, idx: number) => (
-                        <div key={idx} className="flex flex-col gap-1">
-                          <span className="text-[10px] text-muted font-mono uppercase">Tipo: {opt.type}</span>
-                          {opt.values && Array.isArray(opt.values) && (
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              {opt.values.map((v: string) => (
-                                <span key={v} className="ds-badge ds-badge--accent text-xs font-mono font-semibold px-2 py-0.5">
-                                  {v}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                          {opt.type === 'budget_tokens' && (
-                            <span className="text-xs text-ink font-mono">
-                              Min: {opt.min || 1024} tokens · Max: {opt.max || 64000} tokens
-                            </span>
-                          )}
-                        </div>
-                      ))}
+            {/* What models.dev says about the model; nothing is shown for a model it does not know */}
+            {selectedModelForDetails.metadata?.known && (() => {
+              const m = selectedModelForDetails.metadata;
+              const size = (n?: number) => (!n ? '—' : n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1).replace('.0', '')}M token` : `${Math.round(n / 1000)}k token`);
+              const yesNo = (v?: boolean) => (v === undefined ? '—' : v ? t('common.yes') : t('common.no'));
+              const levels = (m.reasoning_options || [])
+                .map((o: any) => (Array.isArray(o.values) ? o.values.join(', ') : o.type === 'budget_tokens' && (o.min || o.max) ? `${o.min ?? 0}–${o.max ?? '∞'} token` : ''))
+                .filter(Boolean)
+                .join('; ');
+              const facts: Array<[string, string]> = [
+                [t('pricing.context_window'), size(m.limit?.context)],
+                [t('pricing.max_output'), size(m.limit?.output)],
+                [t('pricing.reasoning'), m.reasoning ? levels || t('common.yes') : t('common.no')],
+                [t('pricing.sheet_sampling'), yesNo(m.temperature)],
+                [t('pricing.sheet_tools'), yesNo(m.toolCall)],
+                [t('pricing.sheet_json'), yesNo(m.structuredOutput)],
+                [t('pricing.sheet_open_weights'), yesNo(m.openWeights)],
+                [t('pricing.sheet_release_date'), m.releaseDate || '—'],
+                [t('pricing.sheet_knowledge'), m.knowledge || '—'],
+              ];
+              return (
+                <dl className="grid grid-cols-2 sm:grid-cols-3 gap-x-8 gap-y-4 text-sm">
+                  {facts.map(([label, value]) => (
+                    <div key={label}>
+                      <dt className="text-xs text-muted">{label}</dt>
+                      <dd className="font-medium text-ink">{value}</dd>
                     </div>
-                  ) : selectedModelForDetails.metadata?.reasoning ? (
-                    <span className="text-xs text-ink font-medium">Reasoning attivo (Opzioni standard)</span>
-                  ) : (
-                    <span className="text-xs text-muted italic">{t('pricing.sheet_no_reasoning')}</span>
-                  )}
-                </div>
-
-                {/* Temperature & Sampling Behavior */}
-                <div className="p-3 bg-sunken rounded-sm border border-hairline flex flex-col gap-1.5">
-                  <span className="text-[11px] font-semibold text-ink">{t('pricing.sheet_sampling_support')}</span>
-                  {selectedModelForDetails.metadata?.temperature === false ? (
-                    <div className="flex items-start gap-2 text-xs text-amber-700 dark:text-amber-400 bg-amber-500/10 p-2.5 rounded-xs border border-amber-500/20">
-                      <Shield size={15} className="shrink-0 mt-0.5 text-amber-600" />
-                      <span className="leading-snug">{t('pricing.sheet_sampling_rejected')}</span>
-                    </div>
-                  ) : (
-                    <div className="flex items-start gap-2 text-xs text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 p-2.5 rounded-xs border border-emerald-500/20">
-                      <Check size={15} className="shrink-0 mt-0.5 text-emerald-600" />
-                      <span className="leading-snug">{t('pricing.sheet_sampling_allowed')}</span>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Feature Badges: Tool Calling, Structured Output, Open Weights */}
-              <div className="flex items-center gap-2 flex-wrap pt-2 border-t border-hairline">
-                <span className={`ds-badge text-xs px-2 py-0.5 ${selectedModelForDetails.metadata?.toolCall ? 'ds-badge--accent' : 'ds-badge--neutral text-muted'}`}>
-                  Tool Calling: {selectedModelForDetails.metadata?.toolCall ? 'Supportato' : 'No'}
-                </span>
-                <span className={`ds-badge text-xs px-2 py-0.5 ${selectedModelForDetails.metadata?.structuredOutput !== false ? 'ds-badge--accent' : 'ds-badge--neutral text-muted'}`}>
-                  Structured Output (JSON): {selectedModelForDetails.metadata?.structuredOutput !== false ? 'Supportato' : 'No'}
-                </span>
-                {selectedModelForDetails.metadata?.openWeights !== undefined && (
-                  <span className="ds-badge ds-badge--neutral text-xs px-2 py-0.5">
-                    {selectedModelForDetails.metadata.openWeights ? t('pricing.sheet_open_weights_yes') : t('pricing.sheet_open_weights_no')}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {/* Section 2: Specifiche e Contesto */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              <div className="p-3 bg-sunken rounded-sm border border-hairline flex flex-col gap-1">
-                <span className="text-[11px] font-medium text-muted">{t('pricing.context_window')}</span>
-                <span className="text-lg font-bold text-ink">
-                  {selectedModelForDetails.metadata?.limit?.context
-                    ? selectedModelForDetails.metadata.limit.context >= 1_000_000
-                      ? `${(selectedModelForDetails.metadata.limit.context / 1_000_000).toFixed(1).replace('.0', '')}M token`
-                      : `${(selectedModelForDetails.metadata.limit.context / 1000).toFixed(0)}k token`
-                    : 'N/A'}
-                </span>
-              </div>
-
-              <div className="p-3 bg-sunken rounded-sm border border-hairline flex flex-col gap-1">
-                <span className="text-[11px] font-medium text-muted">{t('pricing.max_output')}</span>
-                <span className="text-lg font-bold text-ink">
-                  {selectedModelForDetails.metadata?.limit?.output
-                    ? `${(selectedModelForDetails.metadata.limit.output / 1000).toFixed(0)}k token`
-                    : 'N/A'}
-                </span>
-              </div>
-
-              <div className="p-3 bg-sunken rounded-sm border border-hairline flex flex-col gap-1">
-                <span className="text-[11px] font-medium text-muted">{t('pricing.sheet_release_date')}</span>
-                <span className="text-sm font-bold text-ink">
-                  {selectedModelForDetails.metadata?.releaseDate || selectedModelForDetails.metadata?.lastUpdated || 'N/A'}
-                </span>
-              </div>
-
-              <div className="p-3 bg-sunken rounded-sm border border-hairline flex flex-col gap-1">
-                <span className="text-[11px] font-medium text-muted">{t('pricing.sheet_knowledge')}</span>
-                <span className="text-sm font-bold text-ink">
-                  {selectedModelForDetails.metadata?.knowledge || 'N/A'}
-                </span>
-              </div>
-            </div>
+                  ))}
+                </dl>
+              );
+            })()}
 
             {/* Section 3: Fornitori e Prezzi Disponibili */}
             <div className="flex flex-col gap-2">
-              <h4 className="text-xs font-bold text-ink uppercase tracking-wider flex items-center gap-1.5">
-                <Database size={14} className="text-accent" />
+              <h4 className="text-xs font-bold text-ink flex items-center gap-1.5">
                 <span>{t('pricing.sheet_sec_providers')}</span>
               </h4>
               <div className="ds-table-wrap border border-hairline rounded-sm">
@@ -4867,19 +5195,19 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                           <td>
                             <div className="flex items-center gap-2">
                               {prov.provider_logo_url && (
-                                <img src={prov.provider_logo_url} alt={prov.provider} className="w-4 h-4 object-contain" />
+                                <img src={prov.provider_logo_url} alt={prov.provider} className="provider-logo w-4 h-4 object-contain" />
                               )}
                               <span className="font-semibold text-xs text-ink">{prov.key_name}</span>
-                              <span className="text-[11px] font-mono text-muted uppercase">({prov.provider})</span>
+                              <span className="text-xs text-muted">{prov.provider}</span>
                               {prov.is_free_tier && (
-                                <span className="ds-badge ds-badge--accent text-[10px]">Free Tier</span>
+                                <span className="ds-badge ds-badge--accent text-xs">{t('badge.free_tier')}</span>
                               )}
                             </div>
                           </td>
-                          <td className="ds-table__num font-mono text-xs">
+                          <td className="ds-table__num text-xs">
                             ${prov.prompt_price_per_1m.toFixed(2)}
                           </td>
-                          <td className="ds-table__num font-mono text-xs">
+                          <td className="ds-table__num text-xs">
                             ${prov.completion_price_per_1m.toFixed(2)}
                           </td>
                           <td className="ds-table__num">
@@ -4889,7 +5217,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                               onClick={() => handleTestCatalogProvider(prov.key_id)}
                               disabled={testState?.loading}
                             >
-                              <Zap size={11} className={testState?.loading ? 'animate-spin text-accent' : ''} />
                               <span>{testState?.loading ? '...' : t('pricing.btn_test')}</span>
                             </button>
                           </td>
@@ -4902,19 +5229,17 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
             </div>
 
             {/* Section 4: JSON Raw Inspection (Provenance) */}
+            {selectedModelForDetails.metadata?.known && (
             <div className="p-3 bg-sunken rounded-sm border border-hairline flex flex-col gap-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-ink flex items-center gap-1.5">
-                  <Info size={13} className="text-accent" />
-                  <span>{t('pricing.sheet_sec_raw')}</span>
-                </span>
+                <span className="text-xs font-semibold text-ink">{t('pricing.sheet_sec_raw')}</span>
                 <button
                   type="button"
                   onClick={() => setShowRawJson(!showRawJson)}
                   className="text-xs text-accent hover:underline cursor-pointer font-medium flex items-center gap-1"
                 >
                   {showRawJson ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                  <span>{showRawJson ? 'Nascondi JSON' : 'Espandi JSON grezzo'}</span>
+                  <span>{showRawJson ? t('pricing.sheet_raw_hide') : t('pricing.sheet_raw_show')}</span>
                 </button>
               </div>
 
@@ -4929,17 +5254,18 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                       setCopiedRawJson(true);
                       setTimeout(() => setCopiedRawJson(false), 2000);
                     }}
-                    className="absolute right-2 top-2 ds-btn ds-btn--secondary ds-btn--sm text-[10px] py-0.5 px-2 flex items-center gap-1 bg-surface z-10"
+                    className="absolute right-2 top-2 ds-btn ds-btn--secondary ds-btn--sm text-xs py-0.5 px-2 flex items-center gap-1 bg-surface z-10"
                   >
                     {copiedRawJson ? <Check size={11} className="text-emerald-500" /> : <Copy size={11} />}
-                    <span>{copiedRawJson ? 'Copiato' : 'Copia'}</span>
+                    <span>{copiedRawJson ? t('qs.copied') : t('qs.copy')}</span>
                   </button>
-                  <pre className="p-3 bg-canvas text-ink text-[11px] font-mono rounded-xs border border-hairline max-h-60 overflow-y-auto leading-relaxed">
+                  <pre className="p-3 bg-canvas text-ink text-xs font-mono rounded-xs border border-hairline max-h-60 overflow-y-auto leading-relaxed">
                     {JSON.stringify(selectedModelForDetails.metadata?.rawMetadata || selectedModelForDetails.metadata, null, 2)}
                   </pre>
                 </div>
               )}
             </div>
+            )}
           </div>
         </div>
       )}
@@ -4954,7 +5280,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                   <h3 className="text-lg font-bold text-ink">
                     {selectedModelForStats}
                   </h3>
-                  <span className="ds-badge ds-badge--accent text-xs">{t('analytics.model_badge')}</span>
                 </div>
                 <p className="text-xs text-muted mt-0.5">
                   {t('analytics.model_subtitle')}
@@ -4986,33 +5311,33 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                 {/* 4 Airy KPI Cards */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div className="p-3 bg-sunken rounded-sm border border-hairline flex flex-col gap-1">
-                    <span className="text-[11px] font-medium text-muted">{t('analytics.model_kpi_requests')}</span>
+                    <span className="text-xs font-medium text-muted">{t('analytics.model_kpi_requests')}</span>
                     <span className="text-xl font-bold text-ink">{modelDetailStats.total_requests}</span>
-                    <span className="text-[10px] text-muted">
+                    <span className="text-xs text-muted">
                       {t('analytics.model_kpi_success_rate', { rate: modelDetailStats.success_rate_pct })}
                     </span>
                   </div>
 
                   <div className="p-3 bg-sunken rounded-sm border border-hairline flex flex-col gap-1">
-                    <span className="text-[11px] font-medium text-muted">{t('analytics.model_kpi_tokens')}</span>
-                    <span className="text-xl font-bold text-ink">{modelDetailStats.total_tokens.toLocaleString()}</span>
-                    <span className="text-[10px] text-muted">
-                      {modelDetailStats.total_prompt_tokens.toLocaleString()} in · {modelDetailStats.total_completion_tokens.toLocaleString()} out
+                    <span className="text-xs font-medium text-muted">{t('analytics.model_kpi_tokens')}</span>
+                    <span className="text-xl font-bold text-ink">{modelDetailStats.total_tokens.toLocaleString(lang)}</span>
+                    <span className="text-xs text-muted">
+                      {modelDetailStats.total_prompt_tokens.toLocaleString(lang)} in · {modelDetailStats.total_completion_tokens.toLocaleString(lang)} out
                     </span>
                   </div>
 
                   <div className="p-3 bg-sunken rounded-sm border border-hairline flex flex-col gap-1">
-                    <span className="text-[11px] font-medium text-muted">{t('analytics.model_kpi_latency')}</span>
+                    <span className="text-xs font-medium text-muted">{t('analytics.model_kpi_latency')}</span>
                     <span className="text-xl font-bold text-ink">{modelDetailStats.avg_latency_ms} ms</span>
-                    <span className="text-[10px] text-muted">
+                    <span className="text-xs text-muted">
                       {modelDetailStats.avg_ttft_ms > 0 ? `TTFT ${modelDetailStats.avg_ttft_ms} ms` : t('analytics.model_kpi_not_measured')}
                     </span>
                   </div>
 
                   <div className="p-3 bg-sunken rounded-sm border border-hairline flex flex-col gap-1">
-                    <span className="text-[11px] font-medium text-muted">{t('analytics.model_kpi_spend')}</span>
+                    <span className="text-xs font-medium text-muted">{t('analytics.model_kpi_spend')}</span>
                     <span className="text-xl font-bold text-ink">${modelDetailStats.total_spend_usd.toFixed(4)}</span>
-                    <span className="text-[10px] text-muted">USD</span>
+                    <span className="text-xs text-muted">USD</span>
                   </div>
                 </div>
 
@@ -5022,7 +5347,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     <span className="font-semibold text-ink">
                       {t('analytics.model_tokens_breakdown')}
                     </span>
-                    <span className="text-muted text-[11px]">
+                    <span className="text-muted text-xs">
                       Prompt: {Math.round((modelDetailStats.total_prompt_tokens / Math.max(modelDetailStats.total_tokens, 1)) * 100)}% · Completion: {Math.round((modelDetailStats.total_completion_tokens / Math.max(modelDetailStats.total_tokens, 1)) * 100)}%
                     </span>
                   </div>
@@ -5030,29 +5355,29 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                     <div
                       className="bg-accent h-full transition-all duration-300"
                       style={{ width: `${Math.round((modelDetailStats.total_prompt_tokens / Math.max(modelDetailStats.total_tokens, 1)) * 100)}%` }}
-                      title={`Prompt: ${modelDetailStats.total_prompt_tokens.toLocaleString()} token`}
+                      title={`Prompt: ${modelDetailStats.total_prompt_tokens.toLocaleString(lang)} token`}
                     />
                     <div
                       className="bg-ink h-full transition-all duration-300"
                       style={{ width: `${Math.round((modelDetailStats.total_completion_tokens / Math.max(modelDetailStats.total_tokens, 1)) * 100)}%` }}
-                      title={`Completion: ${modelDetailStats.total_completion_tokens.toLocaleString()} token`}
+                      title={`Completion: ${modelDetailStats.total_completion_tokens.toLocaleString(lang)} token`}
                     />
                   </div>
-                  <div className="flex items-center gap-4 text-[11px] text-muted mt-0.5">
+                  <div className="flex items-center gap-4 text-xs text-muted mt-0.5">
                     <span className="flex items-center gap-1.5">
                       <span className="w-2 h-2 rounded-full bg-accent inline-block" />
-                      <span>Prompt (input): {modelDetailStats.total_prompt_tokens.toLocaleString()}</span>
+                      <span>Prompt (input): {modelDetailStats.total_prompt_tokens.toLocaleString(lang)}</span>
                     </span>
                     <span className="flex items-center gap-1.5">
                       <span className="w-2 h-2 rounded-full bg-ink inline-block" />
-                      <span>Completion (output): {modelDetailStats.total_completion_tokens.toLocaleString()}</span>
+                      <span>Completion (output): {modelDetailStats.total_completion_tokens.toLocaleString(lang)}</span>
                     </span>
                   </div>
                 </div>
 
                 {/* Table 1: Breakdown by Provider */}
                 <div className="flex flex-col gap-2">
-                  <h4 className="text-xs font-bold uppercase tracking-wider text-muted">
+                  <h4 className="text-xs font-bold text-muted">
                     {t('analytics.model_providers_title')}
                   </h4>
                   <div className="bg-surface border border-hairline rounded-sm overflow-hidden text-xs">
@@ -5071,23 +5396,23 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                         {modelDetailStats.by_provider.map((prov) => (
                           <tr key={prov.provider}>
                             <td className="font-semibold text-ink">
-                              <span className="ds-badge text-[10px]">{prov.provider}</span>
+                              <span className="text-xs text-muted">{prov.provider}</span>
                             </td>
                             <td>
                               <div className="flex items-center gap-2">
                                 <span>{prov.requests}</span>
-                                <span className="ds-badge text-[10px]">{prov.share_pct}%</span>
+                                <span className="text-xs tabular-nums">{prov.share_pct}%</span>
                               </div>
                             </td>
-                            <td className="text-muted font-mono text-[11px]">
+                            <td className="text-muted text-xs">
                               {prov.avg_latency_ms} ms {prov.avg_ttft_ms > 0 ? `· TTFT ${prov.avg_ttft_ms} ms` : ''} {prov.tokens_per_sec ? `· ${prov.tokens_per_sec} tok/s` : ''}
                             </td>
-                            <td>{prov.total_tokens.toLocaleString()}</td>
+                            <td>{prov.total_tokens.toLocaleString(lang)}</td>
                             <td>
                               {prov.error_count > 0 ? (
-                                <span className="ds-badge ds-badge--err text-[10px]">{prov.error_count}</span>
+                                <span className="ds-badge ds-badge--err text-xs">{prov.error_count}</span>
                               ) : (
-                                <span className="text-muted text-[11px]">0</span>
+                                <span className="text-muted text-xs">0</span>
                               )}
                             </td>
                             <td className="ds-table__num font-semibold text-ink">${prov.cost_usd.toFixed(4)}</td>
@@ -5101,7 +5426,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                 {/* Table 2: Breakdown by Application */}
                 {modelDetailStats.by_app.length > 0 && (
                   <div className="flex flex-col gap-2">
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-muted">
+                    <h4 className="text-xs font-bold text-muted">
                       {t('analytics.model_apps_title')}
                     </h4>
                     <div className="bg-surface border border-hairline rounded-sm overflow-hidden text-xs">
@@ -5120,13 +5445,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ user, onLogout }) => {
                             <tr key={app.app_id}>
                               <td className="font-semibold text-ink flex items-center gap-1.5">
                                 <Key size={12} className="text-accent" />
-                                <span>{app.app_name}</span>
+                                <span>{appLabel(app)}</span>
                               </td>
                               <td>{app.requests}</td>
                               <td>
-                                <span className="ds-badge text-[10px]">{app.share_pct}%</span>
+                                <span className="text-xs tabular-nums">{app.share_pct}%</span>
                               </td>
-                              <td>{app.total_tokens.toLocaleString()}</td>
+                              <td>{app.total_tokens.toLocaleString(lang)}</td>
                               <td className="ds-table__num font-semibold text-ink">${app.cost_usd.toFixed(4)}</td>
                             </tr>
                           ))}

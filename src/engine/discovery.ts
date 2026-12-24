@@ -1,4 +1,5 @@
 import { providers } from '@opencode-ai/models/snapshot';
+import { ADDRESSES, providerId } from './providers';
 
 export interface DiscoveredModelResult {
   success: boolean;
@@ -20,28 +21,28 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   {
     id: 'openai',
     name: 'OpenAI',
-    baseUrl: 'https://api.openai.com/v1',
+    baseUrl: ADDRESSES.openai!,
     description: 'GPT-4o, GPT-4o-mini, o1, o3-mini',
     defaultModels: ['gpt-4o', 'gpt-4o-mini', 'o1', 'o3-mini'],
   },
   {
     id: 'gemini',
     name: 'Google AI Studio (Gemini)',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/',
+    baseUrl: ADDRESSES.google!,
     description: 'Gemini 2.0 Flash, 1.5 Flash, 1.5 Pro',
     defaultModels: ['gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-1.5-pro'],
   },
   {
     id: 'groq',
     name: 'Groq',
-    baseUrl: 'https://api.groq.com/openai/v1',
+    baseUrl: ADDRESSES.groq!,
     description: 'Llama 3.3 70B, Llama 3.1 8B, Mixtral',
     defaultModels: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'],
   },
   {
     id: 'mistral',
     name: 'Mistral AI',
-    baseUrl: 'https://api.mistral.ai/v1',
+    baseUrl: ADDRESSES.mistral!,
     description: 'Mistral Large, Codestral, Mistral Small',
     defaultModels: ['mistral-large-latest', 'codestral-latest', 'mistral-small-latest'],
   },
@@ -55,14 +56,14 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   {
     id: 'openrouter',
     name: 'OpenRouter',
-    baseUrl: 'https://openrouter.ai/api/v1',
+    baseUrl: ADDRESSES.openrouter!,
     description: 'Unified router with 100+ multi-provider models',
     defaultModels: ['openai/gpt-4o', 'anthropic/claude-3.5-sonnet', 'google/gemini-2.0-flash-exp:free'],
   },
   {
     id: 'together',
     name: 'Together AI',
-    baseUrl: 'https://api.together.xyz/v1',
+    baseUrl: ADDRESSES.togetherai!,
     description: 'Ultra-fast open-source LLM inference',
     defaultModels: ['meta-llama/Llama-3.3-70B-Instruct-Turbo'],
   },
@@ -89,18 +90,39 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   },
 ];
 
+function presetFor(id: string): ProviderPreset | undefined {
+  return PROVIDER_PRESETS.find((p) => p.id !== 'custom' && providerId(p.id) === id);
+}
+
+export interface ProviderEntry {
+  id: string;
+  name: string;
+  baseUrl: string;
+  modelsCount: number;
+}
+
+function providerEntry(p: any): ProviderEntry {
+  const preset = presetFor(p.id);
+  return {
+    id: p.id as string,
+    name: (preset?.name || p.name || p.id) as string,
+    baseUrl: ((p.api || preset?.baseUrl || ADDRESSES[p.id] || '') as string).replace(/\/+$/, ''),
+    modelsCount: p.models ? Object.keys(p.models).length : 0,
+  };
+}
+
 /**
  * Returns the full catalog of 235 providers known by models.dev,
  * with popular top providers prioritized for autocomplete and rapid setup.
  */
-export function getAllModelsDevProviders(): Array<{ id: string; name: string; baseUrl: string; modelsCount: number }> {
+export function getAllModelsDevProviders(): ProviderEntry[] {
   const topIds = [
     'openai', 'inception', 'anthropic', 'google', 'openrouter',
-    'deepseek', 'groq', 'mistral', 'together', 'xai',
-    'cerebras', 'fireworks-ai', 'cohere', 'ollama', 'custom'
+    'deepseek', 'groq', 'mistral', 'togetherai', 'xai',
+    'cerebras', 'fireworks-ai', 'cohere', 'ollama', 'jev', 'custom'
   ];
 
-  const result: Array<{ id: string; name: string; baseUrl: string; modelsCount: number }> = [];
+  const result: ProviderEntry[] = [];
   const seen = new Set<string>();
 
   for (const id of topIds) {
@@ -114,14 +136,9 @@ export function getAllModelsDevProviders(): Array<{ id: string; name: string; ba
       seen.add('custom');
       continue;
     }
-    const p = (providers as any)[id];
+    const p = (providers as any)[id] ?? presetFor(id);
     if (p) {
-      result.push({
-        id: p.id,
-        name: p.name || p.id,
-        baseUrl: (p.api || '').replace(/\/+$/, ''),
-        modelsCount: p.models ? Object.keys(p.models).length : 0,
-      });
+      result.push(providerEntry(p));
       seen.add(id);
     }
   }
@@ -130,14 +147,7 @@ export function getAllModelsDevProviders(): Array<{ id: string; name: string; ba
     .filter((p: any) => p && p.id && !seen.has(p.id))
     .sort((a: any, b: any) => (a.name || a.id).localeCompare(b.name || b.id));
 
-  for (const p of remaining as any[]) {
-    result.push({
-      id: p.id,
-      name: p.name || p.id,
-      baseUrl: (p.api || '').replace(/\/+$/, ''),
-      modelsCount: p.models ? Object.keys(p.models).length : 0,
-    });
-  }
+  for (const p of remaining as any[]) result.push(providerEntry(p));
 
   return result;
 }

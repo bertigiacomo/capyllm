@@ -39,6 +39,7 @@ describe('Telegram Webhook Notifications', () => {
   beforeEach(async () => {
     db = initDatabase(':memory:');
     clearTelegramCache();
+    db.query("INSERT INTO users (id, email, role, created_at) VALUES ('u-admin-tg', 'admin@capyllm.ai', 'admin', ?)").run(Date.now());
     adminCookie = await createAdminCookie();
   });
 

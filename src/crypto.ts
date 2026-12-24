@@ -1,11 +1,76 @@
 import crypto from 'node:crypto';
 
+export const DEFAULT_MASTER_KEY = 'default-capyllm-insecure-master-key-must-change-in-prod';
+export const DEFAULT_COOKIE_SECRET = 'capyllm-default-session-secret-change-in-prod';
+
+/** True when running under the test runner (bun test sets NODE_ENV=test). */
+export function isTestRuntime(): boolean {
+  return process.env.NODE_ENV === 'test';
+}
+
+export const MIN_SECRET_LENGTH = 32;
+
+/** Every placeholder string documented in README.md, docker-compose.yml and .env.example. */
+export const KNOWN_PLACEHOLDER_SECRETS: readonly string[] = [
+  'generate-a-strong-random-master-key-here',
+  'generate-another-random-secret',
+  'change-this-to-a-secure-32-character-secret',
+  'change-this-too',
+  'inserisci-una-chiave-segreta-di-almeno-32-caratteri',
+  'your-secret-master-encryption-key-min-32-chars',
+];
+
+const PLACEHOLDER_HINT = /^(change-?this|change-?me|generate-a|generate-another|your-secret|inserisci-una)/i;
+
+/**
+ * True when a secret is unset, shorter than MIN_SECRET_LENGTH, a built-in default,
+ * a documented placeholder, or visibly looks like a placeholder.
+ */
+export function isInsecureSecret(value: string | undefined | null): boolean {
+  if (!value || !value.trim()) return true;
+  const v = value.trim();
+  if (v.length < MIN_SECRET_LENGTH) return true;
+  if (v === DEFAULT_MASTER_KEY || v === DEFAULT_COOKIE_SECRET) return true;
+  const lower = v.toLowerCase();
+  if (KNOWN_PLACEHOLDER_SECRETS.some((p) => p.toLowerCase() === lower)) return true;
+  return PLACEHOLDER_HINT.test(v);
+}
+
+/**
+ * Fails closed outside the test runner when CAPY_MASTER_KEY or the cookie secret is missing or default.
+ * Throws with an actionable message.
+ */
+export function assertSecureConfig(): void {
+  if (isTestRuntime()) return;
+  if (isInsecureSecret(process.env.CAPY_MASTER_KEY)) {
+    throw new Error(
+      'CAPY_MASTER_KEY is not set or uses a built-in/placeholder value or is shorter than 32 characters. Refusing to start. ' +
+      'Set CAPY_MASTER_KEY to a long random secret (e.g. `openssl rand -hex 32`).'
+    );
+  }
+  const cookie = process.env.CAPY_COOKIE_SECRET || process.env.CAPY_MASTER_KEY;
+  if (isInsecureSecret(cookie)) {
+    throw new Error(
+      'CAPY_COOKIE_SECRET is not set or uses a built-in/placeholder value or is shorter than 32 characters. Refusing to start. ' +
+      'Set CAPY_COOKIE_SECRET to a long random secret (e.g. `openssl rand -hex 32`).'
+    );
+  }
+}
+
 /**
  * Returns the derived 32-byte AES key from CAPY_MASTER_KEY.
+ * Outside the test runner an unset or default key is a hard error (fail closed).
  */
 export function getMasterKey(): Buffer {
-  const envKey = process.env.CAPY_MASTER_KEY || 'default-capyllm-insecure-master-key-must-change-in-prod';
-  return crypto.createHash('sha256').update(envKey).digest();
+  let envKey = process.env.CAPY_MASTER_KEY;
+  if (isInsecureSecret(envKey)) {
+    // Under the test runner any non-empty value is honoured; otherwise the dev default is used.
+    if (!isTestRuntime()) {
+      throw new Error('CAPY_MASTER_KEY is not set or uses a built-in/placeholder value or is shorter than 32 characters. Refusing to use an insecure master key.');
+    }
+    if (!envKey) envKey = DEFAULT_MASTER_KEY;
+  }
+  return crypto.createHash('sha256').update(envKey as string).digest();
 }
 
 export interface DecryptResult {

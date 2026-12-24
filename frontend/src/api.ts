@@ -126,6 +126,8 @@ export interface DashboardStats {
     completion_tokens: number;
     cost_usd: number;
   };
+  daily_reset_hour?: number;
+  today_started_at?: number;
   quota: {
     daily_token_limit: number;
     current_daily_tokens: number;
@@ -142,8 +144,10 @@ export interface DashboardStats {
   provider_reliability?: ProviderReliabilityStat[];
 }
 
-export async function getAdminStats(): Promise<DashboardStats> {
-  const res = await fetch('/api/admin/stats');
+export type StatsRange = 'today' | '7d' | 'all';
+
+export async function getAdminStats(range: StatsRange = 'all'): Promise<DashboardStats> {
+  const res = await fetch(range === 'all' ? '/api/admin/stats' : `/api/admin/stats?range=${range}`);
   if (!res.ok) throw new Error('Failed to load stats');
   return await res.json();
 }
@@ -201,13 +205,14 @@ export async function createUpstreamKey(data: {
   api_key: string;
   pool_id?: string;
   is_free_tier?: boolean;
+  data_training?: 'yes' | 'no' | 'unknown';
   daily_token_limit?: number;
   budget_type?: 'usd' | 'tokens';
   budget_cadence?: 'daily' | 'weekly' | 'monthly' | 'one-shot';
   budget_limit?: number;
   api_schema?: 'chat_completions' | 'responses' | 'decision' | 'custom';
   supported_schemas?: string[];
-  custom_schema_config?: string;
+  custom_schema_config?: string | null;
 }) {
   const res = await fetch('/api/admin/keys', {
     method: 'POST',
@@ -231,13 +236,14 @@ export async function updateUpstreamKey(
     pool_id?: string;
     is_active?: boolean;
     is_free_tier?: boolean;
+    data_training?: 'yes' | 'no' | 'unknown';
     daily_token_limit?: number;
     budget_type?: 'usd' | 'tokens';
     budget_cadence?: 'daily' | 'weekly' | 'monthly' | 'one-shot';
     budget_limit?: number;
     api_schema?: 'chat_completions' | 'responses' | 'decision' | 'custom';
     supported_schemas?: string[];
-    custom_schema_config?: string;
+    custom_schema_config?: string | null;
   }
 ) {
   const res = await fetch(`/api/admin/keys/${id}`, {
@@ -260,6 +266,7 @@ export async function resetUpstreamKeyTokens(id: string) {
 
 export interface SystemInfo {
   version: string;
+  schema_version: number | null;
   bun_version: string;
   uptime_seconds: number;
   database_path: string;
@@ -274,6 +281,41 @@ export async function getSystemInfo(): Promise<SystemInfo> {
   const res = await fetch('/api/admin/system/info');
   if (!res.ok) throw new Error('Failed to load system info');
   return await res.json();
+}
+
+export interface UpdateStatus {
+  updated?: { from: string; to: string; at: number; backup: string | null } | null;
+  enabled: boolean;
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string | null;
+  published_at: string | null;
+  checked_at: number | null;
+  error: string | null;
+}
+
+export async function getUpdateStatus(): Promise<UpdateStatus> {
+  const res = await fetch('/api/admin/system/update');
+  if (!res.ok) throw new Error('Failed to load update status');
+  return await res.json();
+}
+
+export async function dismissUpdateNotice(): Promise<void> {
+  const res = await fetch('/api/admin/system/update/seen', { method: 'POST' });
+  if (!res.ok) throw new Error('Failed to dismiss the notice');
+}
+
+export async function restoreBackup(file: File): Promise<void> {
+  const res = await fetch('/api/admin/system/restore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: file,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'Restore failed');
+  }
 }
 
 export async function clearLogs(days = 0): Promise<{ success: boolean; deleted: number }> {
@@ -329,7 +371,7 @@ export async function getPools() {
 export async function createPool(data: {
   id: string;
   name: string;
-  description?: string;
+  description?: string | null;
   budget_type?: 'tokens' | 'usd';
   budget_cadence?: 'daily' | 'weekly' | 'monthly' | 'one-shot';
   budget_limit?: number;
@@ -352,7 +394,7 @@ export async function updatePool(
   id: string,
   data: {
     name?: string;
-    description?: string;
+    description?: string | null;
     budget_type?: 'tokens' | 'usd';
     budget_cadence?: 'daily' | 'weekly' | 'monthly' | 'one-shot';
     budget_limit?: number;
@@ -379,6 +421,8 @@ export async function setPoolRoutes(
     upstream_key_id: string;
     priority: number;
     model_pattern?: string;
+    /** Omitted: keep the stored value. null or '': call the requested model. */
+    target_model?: string | null;
     token_limit?: number;
     cost_limit?: number;
     reasoning_effort?: string | null;
@@ -423,8 +467,9 @@ export async function createVirtualKey(data: {
   budget_limit?: number;
   budget_monthly_usd?: number;
   allowed_pools?: string[];
-  allowed_models?: string[];
+  allowed_models?: string[] | null;
   include_metadata?: boolean | number;
+  save_responses?: boolean | number;
 }) {
   const res = await fetch('/api/admin/virtual-keys', {
     method: 'POST',
@@ -442,7 +487,7 @@ export interface EnrichedCatalogModel {
   model: string;
   metadata?: {
     name: string;
-    description?: string;
+    description?: string | null;
     modalities?: { input: string[]; output: string[] };
     limit?: { context?: number; output?: number };
     reasoning?: boolean;
@@ -497,8 +542,9 @@ export async function updateVirtualKey(
     budget_monthly_usd?: number;
     is_active?: boolean;
     allowed_pools?: string[];
-    allowed_models?: string[];
+    allowed_models?: string[] | null;
     include_metadata?: boolean | number;
+    save_responses?: boolean | number;
   }
 ) {
   const res = await fetch(`/api/admin/virtual-keys/${id}`, {
@@ -532,10 +578,18 @@ export const updateCapyKey = updateVirtualKey;
 export const deleteCapyKey = deleteVirtualKey;
 export const resetCapyKeySpend = resetVirtualKeySpend;
 
-export async function getLogs(limit = 50, offset = 0, model?: string, provider?: string) {
+export async function getSavedResponse(logId: string): Promise<string> {
+  const res = await fetch(`/api/admin/logs/${logId}/response`);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || 'Failed to load the response');
+  return body.content;
+}
+
+export async function getLogs(limit = 50, offset = 0, filter: { app?: string; model?: string; status?: string } = {}) {
   const params = new URLSearchParams({ limit: limit.toString(), offset: offset.toString() });
-  if (model) params.set('model', model);
-  if (provider) params.set('provider', provider);
+  if (filter.model) params.set('model', filter.model);
+  if (filter.app) params.set('virtual_key_id', filter.app);
+  if (filter.status) params.set('status', filter.status);
   const res = await fetch(`/api/admin/logs?${params.toString()}`);
   if (!res.ok) throw new Error('Failed to load logs');
   return await res.json();

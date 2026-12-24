@@ -1,19 +1,19 @@
+import { providerId } from '../src/engine/providers';
 import { describe, it, expect, beforeEach } from 'bun:test';
 import {
   getModelsDevCatalog,
   getEnrichedModelMetadata,
-  normalizeProviderForModelsDev,
   getProviderLogoUrl,
 } from '../src/services/models_dev';
 
 describe('models.dev API Integration & Enriched Metadata', () => {
   it('normalizes provider aliases correctly', () => {
-    expect(normalizeProviderForModelsDev('gemini')).toBe('google');
-    expect(normalizeProviderForModelsDev('google')).toBe('google');
-    expect(normalizeProviderForModelsDev('claude')).toBe('anthropic');
-    expect(normalizeProviderForModelsDev('anthropic')).toBe('anthropic');
-    expect(normalizeProviderForModelsDev('openai')).toBe('openai');
-    expect(normalizeProviderForModelsDev('openrouter')).toBe('openrouter');
+    expect(providerId('gemini')).toBe('google');
+    expect(providerId('google')).toBe('google');
+    expect(providerId('claude')).toBe('anthropic');
+    expect(providerId('anthropic')).toBe('anthropic');
+    expect(providerId('openai')).toBe('openai');
+    expect(providerId('openrouter')).toBe('openrouter');
   });
 
   it('generates valid vector SVG logo URLs from models.dev', () => {

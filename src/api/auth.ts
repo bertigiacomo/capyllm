@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import crypto from 'node:crypto';
 import { getDatabase, type User, type UserInvite, type PasskeyCredential } from '../db';
 import {
@@ -17,6 +18,7 @@ import {
 } from '../auth/session';
 
 export const authRouter = new Hono();
+authRouter.use('*', bodyLimit({ maxSize: 256 * 1024 }));
 
 import { SetupOptionsSchema, SetupVerifySchema } from '../schema';
 
@@ -102,6 +104,10 @@ authRouter.post('/setup/verify', async (c) => {
         user.role,
         user.created_at
       );
+    } else if (invite.role === 'admin' && user.role !== 'admin') {
+      // An invite with a higher role also applies to somebody who already has an account
+      db.query("UPDATE users SET role = 'admin' WHERE id = ?").run(user.id);
+      user = { ...user, role: 'admin' };
     }
 
     // Save Passkey Credential
@@ -183,7 +189,8 @@ authRouter.post('/login/verify', async (c) => {
   }
 
   try {
-    const pubKeyUint8 = Buffer.from(credential.public_key, 'base64url');
+    // Copied into a plain ArrayBuffer-backed array, as @simplewebauthn expects
+    const pubKeyUint8 = new Uint8Array(Buffer.from(credential.public_key, 'base64url'));
     let transports: any[] | undefined = undefined;
     if (credential.transports) {
       try {

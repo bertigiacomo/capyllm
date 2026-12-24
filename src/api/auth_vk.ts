@@ -2,15 +2,13 @@ import type { Context, Next } from 'hono';
 import { getDatabase, calculateNextResetAt, type VirtualKey } from '../db';
 import { hashVirtualKey } from '../crypto';
 import { notifyBudgetExceededAsync } from '../engine/telegram';
+import { rpmExceeded, tpmExceeded } from '../engine/ratelimit';
 
 declare module 'hono' {
   interface ContextVariableMap {
     virtualKey: VirtualKey;
   }
 }
-
-// In-memory sliding window rate limiter for virtual keys: keyId -> timestamps[]
-const rpmTracker = new Map<string, number[]>();
 
 export async function requireVirtualKey(c: Context, next: Next) {
   const authHeader = c.req.header('authorization') || c.req.header('x-api-key');
@@ -68,6 +66,21 @@ export async function requireVirtualKey(c: Context, next: Next) {
   }
 
   const now = Date.now();
+
+  // Key expiry (epoch ms, null = never expires)
+  if (vk.expires_at && now >= vk.expires_at) {
+    return c.json(
+      {
+        error: {
+          message: 'This API key has expired',
+          type: 'authentication_error',
+          code: 'api_key_expired',
+        },
+      },
+      401
+    );
+  }
+
   const cadence = vk.budget_cadence || 'monthly';
 
   // Check automated budget reset for periodic cadences
@@ -82,7 +95,7 @@ export async function requireVirtualKey(c: Context, next: Next) {
   }
 
   // Budget limit check (Tokens or USD, across Daily/Weekly/Monthly/One-shot)
-  const budgetLimit = vk.budget_limit > 0 ? vk.budget_limit : (vk.budget_monthly_usd || 0);
+  const budgetLimit = vk.budget_limit > 0 ? vk.budget_limit : 0;
   const budgetType = vk.budget_type || 'usd';
 
   if (budgetLimit > 0) {
@@ -121,24 +134,30 @@ export async function requireVirtualKey(c: Context, next: Next) {
     }
   }
 
-  // RPM check
-  if (vk.rate_limit_rpm > 0) {
-    const now = Date.now();
-    const windowStart = now - 60_000;
-    const history = (rpmTracker.get(vk.id) || []).filter(ts => ts > windowStart);
-    if (history.length >= vk.rate_limit_rpm) {
-      return c.json(
-        {
-          error: {
-            message: `Rate limit of ${vk.rate_limit_rpm} requests per minute exceeded`,
-            type: 'rate_limit_error',
-          },
+  // RPM / TPM pre-checks. These do not consume quota: the request is counted against RPM only
+  // once it passed validation (see consumeRpm in the relay); TPM is charged when it finishes.
+  if (rpmExceeded(vk)) {
+    return c.json(
+      {
+        error: {
+          message: `Rate limit of ${vk.rate_limit_rpm} requests per minute exceeded`,
+          type: 'rate_limit_error',
         },
-        429
-      );
-    }
-    history.push(now);
-    rpmTracker.set(vk.id, history);
+      },
+      429
+    );
+  }
+  if (tpmExceeded(vk)) {
+    return c.json(
+      {
+        error: {
+          message: `Rate limit of ${vk.rate_limit_tpm} tokens per minute exceeded`,
+          type: 'rate_limit_error',
+          code: 'tpm_limit_exceeded',
+        },
+      },
+      429
+    );
   }
 
   c.set('virtualKey', vk);
